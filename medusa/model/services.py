@@ -29,6 +29,7 @@ class TraefikRoute(BaseModel):
     cert_sans: tuple[str, ...] = ()
     redirect_host: str | None = None
     auth_policy: str | None = None
+    auth_bypass: tuple[str, ...] = ()
 
 
 class ComposeService(BaseModel):

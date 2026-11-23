@@ -43,6 +43,12 @@ access_control:
 {% for rule in auth.rules %}
     - domain: {{ rule.domain | tojson }}
       policy: {{ rule.policy | tojson }}
+{% if rule.resources %}
+      resources:
+{% for resource in rule.resources %}
+        - {{ resource | tojson }}
+{% endfor %}
+{% endif %}
 {% endfor %}
 
 session:

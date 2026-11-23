@@ -1645,6 +1645,7 @@ def _normalize_traefik_routes(service, dns_model: DnsModel) -> list[TraefikRoute
                 cert_main=f"*.{parent}",
                 cert_sans=(parent,),
                 auth_policy=_route_auth_policy(route),
+                auth_bypass=tuple(route.auth_bypass or ()),
             )
         )
         routes.append(
@@ -1828,6 +1829,17 @@ def _normalize_auth(
                 if route.auth_policy == "default"
                 else route.auth_policy
             )
+            if route.auth_bypass:
+                rules.append(
+                    AuthRule(
+                        domain=domain,
+                        policy="bypass",
+                        resources=tuple(
+                            f"^{re.escape(prefix)}([/?].*)?$"
+                            for prefix in route.auth_bypass
+                        ),
+                    )
+                )
             rules.append(AuthRule(domain=domain, policy=policy))
         oidc_clients = []
         for service in sorted(clients, key=lambda item: item.id):

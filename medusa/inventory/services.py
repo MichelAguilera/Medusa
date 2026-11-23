@@ -26,6 +26,7 @@ class RouteInventory(BaseModel):
     middlewares: list[str] | None = None
     acme: bool | None = None
     auth: bool | Literal["one_factor", "two_factor"] | None = None
+    auth_bypass: list[str] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -33,6 +34,29 @@ class RouteInventory(BaseModel):
         if isinstance(data, str):
             return {"host": data}
         return data
+
+    @field_validator("auth_bypass")
+    @classmethod
+    def normalize_auth_bypass(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        normalized = []
+        for item in value:
+            prefix = item.strip().rstrip("/")
+            if not item.strip().startswith("/") or not prefix:
+                raise ValueError(
+                    f"auth_bypass entries must be path prefixes below /, got {item!r}"
+                )
+            normalized.append(prefix)
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("auth_bypass cannot contain duplicates")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_auth_bypass_needs_auth(self) -> Self:
+        if self.auth_bypass and not self.auth:
+            raise ValueError("auth_bypass is only valid on a route with auth")
+        return self
 
     @field_validator("host", "name")
     @classmethod

@@ -10,6 +10,7 @@ class AuthRule(BaseModel):
 
     domain: str
     policy: Literal["bypass", "one_factor", "two_factor"]
+    resources: tuple[str, ...] = ()
 
 
 class OidcClient(BaseModel):
