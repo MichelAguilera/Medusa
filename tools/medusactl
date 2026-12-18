@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.47.0"
+VERSION="0.47.2"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -1106,6 +1106,13 @@ _compose_interactive() {
 
     # Host-side argv: logs/ps take [forwarded flags...] [service];
     # exec takes service [command...].
+    local -a exec_flags=() outer_tty=(-tt)
+    local inner_tty=-t
+    if [[ ! -t 0 ]]; then
+        exec_flags=(-T)
+        outer_tty=(-T)
+        inner_tty=-T
+    fi
     local -a dcargs=("$verb")
     case "$verb" in
         logs|ps)
@@ -1113,7 +1120,7 @@ _compose_interactive() {
             [[ -n "$service" ]] && dcargs+=("$service")
             ;;
         exec)
-            dcargs+=("$service" "${rest[@]}")
+            dcargs+=("${exec_flags[@]}" "$service" "${rest[@]}")
             ;;
     esac
 
@@ -1147,7 +1154,7 @@ _compose_interactive() {
     local remote
     remote=$(cat <<'REMOTE'
 set -euo pipefail
-exec ssh -t "$HOST" "$HOSTCMD"
+exec ssh "$INNER_TTY" "$HOST" "$HOSTCMD"
 REMOTE
 )
 
@@ -1157,7 +1164,7 @@ REMOTE
     mapfile -t ssh_opts < <(ssh_base_opts)
     printf "%s==>%s compose %s %s%s\n" "$color_blue" "$color_reset" \
         "$verb" "$stack" "${service:+ /$service}" >&2
-    ssh -tt "${ssh_opts[@]}" "$target" \
+    ssh "${outer_tty[@]}" "${ssh_opts[@]}" "$target" \
         "MEDUSA_CONTROLLER_PATH=$(printf %q "$MEDUSA_CONTROLLER_PATH") \
          MEDUSA_INVENTORY_DIR=$(printf %q "$MEDUSA_CONTROLLER_INVENTORY_PATH/inventory") \
          MEDUSA_SECRETS_DIR=$(printf %q "$MEDUSA_CONTROLLER_INVENTORY_PATH/secrets") \
@@ -1165,6 +1172,7 @@ REMOTE
          STACK=$(printf %q "$stack") \
          HOST=$(printf %q "$host") \
          HOSTCMD=$(printf %q "$hostcmd") \
+         INNER_TTY=$(printf %q "$inner_tty") \
          bash -c $(printf %q "$remote")"
 }
 
@@ -1257,7 +1265,7 @@ EOF
     service=$(jq -r .service <<< "$entry")
     [[ "$state" != "dormant" ]] || fail "exec: '$host' is declared dormant (T-091); wake it in dns.yaml first"
     local -a command
-    mapfile -t command < <(jq -r '.command[]' <<< "$entry")
+    mapfile -d '' -t command < <(jq -j '.command[] | (., "\u0000")' <<< "$entry")
     _compose_interactive exec "$stack" --host "$host" --service "$service" -- "${command[@]}" "$@"
 }
 
