@@ -5,6 +5,13 @@ from pydantic import BaseModel, ConfigDict
 from medusa.model.auth import AuthModel
 
 
+class ServiceProgram(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    command: tuple[str, ...]
+
+
 class ServiceRecord(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -12,6 +19,7 @@ class ServiceRecord(BaseModel):
     name: str
     host: str
     stack: str | None
+    programs: tuple[ServiceProgram, ...] = ()
 
 
 class TraefikRoute(BaseModel):

@@ -14,6 +14,8 @@ from pydantic import (
 
 from medusa.inventory.auth import AuthSecretsInventory
 
+PROGRAM_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
 
 class RouteInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -444,6 +446,32 @@ class ServiceMountInventory(BaseModel):
         return normalized.rstrip("/") or "/"
 
 
+class ProgramInventory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    command: list[str] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not PROGRAM_NAME_PATTERN.fullmatch(normalized):
+            raise ValueError(
+                f"program name must match {PROGRAM_NAME_PATTERN.pattern}, got {value!r}"
+            )
+        return normalized
+
+    @field_validator("command")
+    @classmethod
+    def validate_command(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value or any(not item.strip() for item in value):
+            raise ValueError("program command must be a non-empty list of non-empty strings")
+        return value
+
+
 class ServicePresetInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -495,6 +523,16 @@ class ServiceInventory(BaseModel):
     mounts: list[ServiceMountInventory] = Field(default_factory=list)
     homepage: HomepageEntryInventory | None = None
     monitoring: MonitoringTargetInventory | None = None
+    programs: list[ProgramInventory] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_programs(self) -> Self:
+        if self.programs and self.compose is None and self.stack is None:
+            raise ValueError(f"service {self.id}: programs need a compose service")
+        names = [program.name for program in self.programs]
+        if len(names) != len(set(names)):
+            raise ValueError(f"service {self.id} declares duplicate program names")
+        return self
 
     @model_validator(mode="after")
     def validate_auth_secrets_on_auth_role(self) -> Self:
@@ -733,6 +771,19 @@ class ServicesInventory(BaseModel):
         ids = [service.id for service in self.services]
         if len(ids) != len(set(ids)):
             raise ValueError("service ids must be unique")
+        return self
+
+    @model_validator(mode="after")
+    def validate_program_names(self) -> Self:
+        owners: dict[str, str] = {}
+        for service in self.services:
+            for program in service.programs:
+                if program.name in owners:
+                    raise ValueError(
+                        f"program {program.name!r} is declared by both "
+                        f"{owners[program.name]} and {service.id}"
+                    )
+                owners[program.name] = service.id
         return self
 
     @model_validator(mode="after")

@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.46.0"
+VERSION="0.47.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -58,6 +58,7 @@ Usage:
     medusactl compose <up|down|restart|pull|list> [stack]
                       [--service <name>] [--host <pattern>] [--check] [--pull]
     medusactl dcv [host]   (container TUI for one stack host, run on the seat)
+    medusactl exec <program> [args...]   (alias -e; run a registered program)
 
   Hosts:
     medusactl add-target <name> --ip <ip> [--bootstrap-ip <addr>]
@@ -1211,6 +1212,55 @@ EOF
         "DOCKER_HOST=ssh://$(printf %q "$host") exec dcv"
 }
 
+cmd_exec() {
+    if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+        cat <<EOF
+medusactl exec <program> [args...]
+medusactl -e <program> [args...]
+
+Run a program registered in the inventory (a service's 'programs:' list)
+inside its container, with the terminal attached. Extra args are appended
+to the program's command. Without a program, lists the registered ones.
+
+Examples:
+  medusactl exec
+  medusactl -e pi
+  medusactl exec pi --help
+EOF
+        return 0
+    fi
+    load_config
+    local program="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    local payload
+    payload=$(remote_medusa_json list-stacks --json) \
+        || fail "exec: could not fetch the stack table from the controller"
+    if [[ -z "$program" ]]; then
+        local listing
+        listing=$(jq -r '.stacks[] | . as $s | (.programs // [])[]
+            | "  \(.name)\t\($s.host)/\($s.stack)/\(.service)\(if $s.state == "dormant" then "  (dormant)" else "" end)"' \
+            <<< "$payload")
+        [[ -n "$listing" ]] || fail "exec: no programs are registered in the inventory"
+        echo "exec: pick a program:" >&2
+        column -t -s $'\t' <<< "$listing" >&2
+        exit 2
+    fi
+    local entry
+    entry=$(jq -c --arg p "$program" '[.stacks[] | . as $s | (.programs // [])[]
+        | select(.name == $p) | {stack: $s.stack, host: $s.host, state: $s.state, service, command}][0] // empty' \
+        <<< "$payload")
+    [[ -n "$entry" ]] || fail "exec: no program '$program' is registered (run 'medusactl exec' for the list)"
+    local stack host state service
+    stack=$(jq -r .stack <<< "$entry")
+    host=$(jq -r .host <<< "$entry")
+    state=$(jq -r .state <<< "$entry")
+    service=$(jq -r .service <<< "$entry")
+    [[ "$state" != "dormant" ]] || fail "exec: '$host' is declared dormant (T-091); wake it in dns.yaml first"
+    local -a command
+    mapfile -t command < <(jq -r '.command[]' <<< "$entry")
+    _compose_interactive exec "$stack" --host "$host" --service "$service" -- "${command[@]}" "$@"
+}
+
 cmd_compose() {
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || -z "${1:-}" ]]; then
         cat <<EOF
@@ -2250,7 +2300,7 @@ _medusactl_complete() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="status controller-status shell check render deploy compose dcv add-target install-nixos-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
+    commands="status controller-status shell check render deploy compose dcv exec add-target install-nixos-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
 
     if [[ "$COMP_CWORD" -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -2305,6 +2355,7 @@ _medusactl() {
         'compose:bring managed Compose stacks up or down'
         'add-target:add a host to inventory'
         'dcv:open the dcv container TUI on a stack host (via the seat)'
+        'exec:run a program registered in the inventory inside its container'
         'install-nixos-target:first-time NixOS install via nixos-anywhere'
         'build-installer:build the installer ISO on the seat'
         'remove-target:strip a host from inventory'
@@ -2390,6 +2441,7 @@ complete -c medusactl -n '__fish_use_subcommand' -a 'render' -d 'Run medusa rend
 complete -c medusactl -n '__fish_use_subcommand' -a 'deploy' -d 'Run controller deployment'
 complete -c medusactl -n '__fish_use_subcommand' -a 'compose' -d 'Bring managed Compose stacks up or down'
 complete -c medusactl -n '__fish_use_subcommand' -a 'dcv' -d 'Open the dcv container TUI on a stack host'
+complete -c medusactl -n '__fish_use_subcommand' -a 'exec' -d 'Run a program registered in the inventory'
 complete -c medusactl -n '__fish_use_subcommand' -a 'add-target' -d 'Add a host to inventory and apply bootstrap blocks'
 complete -c medusactl -n '__fish_use_subcommand' -a 'remove-target' -d 'Strip a host from inventory + bootstrap blocks'
 complete -c medusactl -n '__fish_use_subcommand' -a 'promote-target' -d 'Clear bootstrap_ip so the host drops out of /etc/hosts'
@@ -2785,6 +2837,10 @@ case "${1:-}" in
     dcv)
         shift
         cmd_dcv "$@"
+        ;;
+    exec|-e)
+        shift
+        cmd_exec "$@"
         ;;
     install-nixos-target)
         shift

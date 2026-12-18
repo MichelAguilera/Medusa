@@ -654,6 +654,18 @@ def list_stacks_cmd(
         key=lambda row: (row[0], row[1]),
     )
     if json_output:
+        programs_by_stack: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for record in loaded.services_model.services:
+            for program in record.programs:
+                programs_by_stack.setdefault(
+                    (record.stack or record.host, record.host), []
+                ).append(
+                    {
+                        "name": program.name,
+                        "service": record.name,
+                        "command": list(program.command),
+                    }
+                )
         _emit_json(
             {
                 "stacks": [
@@ -663,6 +675,10 @@ def list_stacks_cmd(
                         "services": services,
                         "platform": platform,
                         "state": state,
+                        "programs": sorted(
+                            programs_by_stack.get((stack, host), []),
+                            key=lambda program: program["name"],
+                        ),
                     }
                     for stack, host, services, platform, state in rows
                 ]

@@ -60,6 +60,7 @@ from medusa.model.nixos import (
 )
 from medusa.model.services import (
     EgressGateway,
+    ServiceProgram,
     ServiceRecord,
     ServicesModel,
     TraefikRoute,
@@ -1301,6 +1302,13 @@ def normalize_services(
             name=service.name,
             host=service.host,
             stack=service.stack,
+            programs=tuple(
+                ServiceProgram(
+                    name=program.name,
+                    command=tuple(program.command or (program.name,)),
+                )
+                for program in service.programs
+            ),
         )
         for service in sorted(services, key=lambda item: item.id)
     )
