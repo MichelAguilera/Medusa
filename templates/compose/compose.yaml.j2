@@ -42,10 +42,13 @@ services:
       - {{ port | tojson }}
 {% endfor %}
 {% endif %}
-{% if service.volumes %}
+{% if service.volumes or service.files %}
     volumes:
 {% for volume in service.volumes %}
       - {{ volume | tojson }}
+{% endfor %}
+{% for file in service.files %}
+      - {{ file.volume | tojson }}
 {% endfor %}
 {% endif %}
 {% if service.gpu %}
@@ -101,11 +104,14 @@ services:
       - {{ secret | tojson }}
 {% endfor %}
 {% endif %}
-{% if service.labels %}
+{% if service.labels or service.files_label %}
     labels:
 {% for label in service.labels %}
       - {{ label | tojson }}
 {% endfor %}
+{% if service.files_label %}
+      - {{ service.files_label | tojson }}
+{% endif %}
 {% endif %}
 {% endfor %}
 {% if compose.secrets %}

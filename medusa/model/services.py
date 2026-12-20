@@ -39,6 +39,15 @@ class TraefikRoute(BaseModel):
     auth_policy: str | None = None
     auth_bypass: tuple[str, ...] = ()
 
+class ComposeServiceFile(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    # Location inside the stack directory, where stack delivery places it.
+    path: str
+    # The compose bind mount of that file, read-only.
+    volume: str
+    content: str
+
 
 class ComposeService(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -71,6 +80,10 @@ class ComposeService(BaseModel):
     data_owner: str | None
     egress: Literal["direct", "tunnel"]
     gpu: bool = False
+    files: tuple["ComposeServiceFile", ...] = ()
+    # Changes whenever a file's content does, so compose recreates the
+    # container: a bind-mounted file is otherwise read once at start.
+    files_label: str | None = None
     # Container DNS servers. Empty for direct services. Tunneled services point
     # at the egress gateway's split resolver so external lookups exit via the
     # tunnel while `.lan` stays local. See T-066.

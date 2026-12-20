@@ -63,6 +63,9 @@ def render_nixos(
             files[stack_dir / "docker-compose.yml"] = _render_compose_file(
                 stack.compose_file, templates_dir
             )
+            for service in stack.compose_file.services:
+                for file in service.files:
+                    files[stack_dir / file.path] = file.content
             for env_file in stack.env_files:
                 files[stack_dir / env_file.path] = _render_env_file(env_file)
         for staged in host.staged_secrets:

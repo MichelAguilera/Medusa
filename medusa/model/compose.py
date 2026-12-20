@@ -1,8 +1,11 @@
+import hashlib
+
 from medusa.inventory.services import ServicesInventory, resolve_egress
 from medusa.model.services import (
     ComposeDataDir,
     ComposeFile,
     ComposeService,
+    ComposeServiceFile,
     EgressGateway,
 )
 from medusa.model.settings import (
@@ -68,6 +71,8 @@ def normalize_compose_services(
                 data_owner=service.compose.data_owner,
                 egress=effective_egress,
                 gpu=service.gpu,
+                files=_service_files(service),
+                files_label=_files_label(service),
                 dns=dns,
                 gateway_network=gateway_network,
             )
@@ -227,3 +232,29 @@ def _compose_secrets(services) -> dict:
         )
     }
     return managed_secrets
+
+
+def _service_files(service) -> tuple[ComposeServiceFile, ...]:
+    files = []
+    for file in service.files:
+        path = f"files/{service.name}/{file.target.strip('/').replace('/', '_')}"
+        files.append(
+            ComposeServiceFile(
+                path=path,
+                volume=f"./{path}:{file.target}:ro",
+                content=file.content,
+            )
+        )
+    return tuple(files)
+
+
+def _files_label(service) -> str | None:
+    if not service.files:
+        return None
+    digest = hashlib.sha256()
+    for file in sorted(service.files, key=lambda item: item.target):
+        digest.update(file.target.encode())
+        digest.update(b"\0")
+        digest.update(file.content.encode())
+        digest.update(b"\0")
+    return f"medusa.files-hash={digest.hexdigest()[:16]}"

@@ -446,6 +446,34 @@ class ServiceMountInventory(BaseModel):
         return normalized.rstrip("/") or "/"
 
 
+class ServiceFileInventory(BaseModel):
+    """A file Medusa delivers into the service's container, read-only, with
+    its content held in the inventory. Never a secret: content is rendered
+    in the clear (use ``settings`` with ``secret`` for those)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str
+    content: str
+
+    @field_validator("target")
+    @classmethod
+    def validate_target(cls, value: str) -> str:
+        if not value.startswith("/") or value.endswith("/") or ":" in value:
+            raise ValueError(
+                f"files target must be an absolute file path without ':' "
+                f"(got {value!r})"
+            )
+        return value
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("files content cannot be empty")
+        return value
+
+
 class ProgramInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -527,6 +555,7 @@ class ServiceInventory(BaseModel):
     homepage: HomepageEntryInventory | None = None
     monitoring: MonitoringTargetInventory | None = None
     programs: list[ProgramInventory] = Field(default_factory=list)
+    files: list[ServiceFileInventory] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_programs(self) -> Self:
@@ -535,6 +564,15 @@ class ServiceInventory(BaseModel):
         names = [program.name for program in self.programs]
         if len(names) != len(set(names)):
             raise ValueError(f"service {self.id} declares duplicate program names")
+        return self
+
+    @model_validator(mode="after")
+    def validate_files(self) -> Self:
+        if self.files and self.compose is None and self.stack is None:
+            raise ValueError(f"service {self.id}: files need a compose service")
+        targets = [file.target for file in self.files]
+        if len(targets) != len(set(targets)):
+            raise ValueError(f"service {self.id} declares duplicate file targets")
         return self
 
     @model_validator(mode="after")
