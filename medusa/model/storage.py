@@ -90,3 +90,5 @@ class StorageModel(BaseModel):
     # Carried into the manifest so the nfs_exports role can warn about datasets
     # under the pool root that back no declared export (T-072).
     zfs_roots: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # (server, ARC ceiling in MiB) for servers that cap the ZFS read cache.
+    zfs_arc_max_mib: tuple[tuple[str, int], ...] = ()

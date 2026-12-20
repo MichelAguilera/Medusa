@@ -143,6 +143,11 @@ def normalize_dns(inventory: DnsInventory) -> DnsModel:
             critical=host.critical,
             nixos_guest=host.nixos_guest,
             nixos_gpu=host.nixos_gpu,
+            tailscale_routes=(
+                tuple(host.tailscale.advertise_routes)
+                if host.tailscale is not None
+                else None
+            ),
             nixos_disko=host.nixos_disko,
             nixos_boot_device=host.nixos_boot_device,
             nixos_admin_keys=tuple(host.nixos_admin_keys),
@@ -453,6 +458,7 @@ def normalize_nixos(
 
     # NFS export server on NixOS (T-096).
     zfs_roots_by_server = dict(storage_model.zfs_roots)
+    zfs_arc_max_by_server = dict(storage_model.zfs_arc_max_mib)
     nfs_by_host: dict[str, NixosNfsServer] = {}
     for server, server_exports in storage_model.exports_by_server:
         if server not in nixos_names:
@@ -466,6 +472,11 @@ def normalize_nixos(
             host_id=(
                 hashlib.sha256(server.encode()).hexdigest()[:8]
                 if zfs_roots
+                else None
+            ),
+            zfs_arc_max_bytes=(
+                zfs_arc_max_by_server[server] * 1024 * 1024
+                if server in zfs_arc_max_by_server
                 else None
             ),
         )
@@ -784,6 +795,7 @@ def normalize_nixos(
             boot_loader=host.nixos_guest != "lxc",
             boot_bios_device=host.nixos_boot_device,
             nvidia_gpu=host.nixos_gpu == "nvidia",
+            tailscale_routes=host.tailscale_routes,
             state_version=host.nixos_state_version or DEFAULT_NIXOS_STATE_VERSION,
             admin_user=host.deploy_user,
             admin_keys=host.nixos_admin_keys,
@@ -1313,6 +1325,13 @@ def normalize_storage(
         mounts=mounts,
         mounts_by_host=mounts_by_host_tuple,
         zfs_roots=tuple(sorted(zfs_roots_by_server.items())),
+        zfs_arc_max_mib=tuple(
+            sorted(
+                (server.name, parse_size_mib(server.zfs_arc_max))
+                for server in inventory.servers
+                if server.zfs_arc_max is not None
+            )
+        ),
     )
 
 

@@ -3,6 +3,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from medusa.inventory.sizes import parse_size_mib
+
 
 class NfsExportInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -82,6 +84,17 @@ class NfsServerInventory(BaseModel):
     zfs_roots: list[str] = Field(default_factory=list)
     # `zfs_root: /tank` is shorthand for `zfs_roots: [/tank]`.
     zfs_root: str | None = None
+    # Ceiling of the ZFS read cache (ARC), e.g. "4G"; None leaves the ZFS
+    # default of most of the host's memory. Needs a declared pool.
+    zfs_arc_max: str | None = None
+
+    @field_validator("zfs_arc_max")
+    @classmethod
+    def validate_zfs_arc_max(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parse_size_mib(value)
+        return value.strip().upper()
 
     @field_validator("name")
     @classmethod
@@ -121,6 +134,10 @@ class NfsServerInventory(BaseModel):
                 raise ValueError("declare zfs_root or zfs_roots, not both")
             self.zfs_roots = [self.zfs_root]
             self.zfs_root = None
+        if self.zfs_arc_max is not None and not self.zfs_roots:
+            raise ValueError(
+                f"server {self.name}: zfs_arc_max needs zfs_root or zfs_roots"
+            )
         return self
 
 

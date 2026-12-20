@@ -164,6 +164,7 @@ def _load_all(
     *,
     on_diagnostics: DiagnosticHandler = lambda _: None,
     use_flake_lock: bool = True,
+    require_secret_sources: bool = True,
 ) -> _Inventory:
     dns_inventory = parse_dns_inventory(load_yaml(paths.dns_inventory))
     dns_model = normalize_dns(dns_inventory)
@@ -174,7 +175,8 @@ def _load_all(
 
     services_inventory = parse_services_inventory(load_yaml(paths.services_inventory))
     auth_inventory = parse_auth_inventory(load_optional_yaml(paths.auth_inventory))
-    _validate_secret_sources(services_inventory, paths, auth_inventory)
+    if require_secret_sources:
+        _validate_secret_sources(services_inventory, paths, auth_inventory)
 
     diagnostics = service_diagnostics(services_inventory) + storage_diagnostics(
         storage_inventory
@@ -211,7 +213,12 @@ def _load_all(
         services_model,
         native_model,
         _load_disko_sources(dns_model, paths),
-        _load_nixos_secret_ciphertexts(dns_model, services_model, paths),
+        _load_nixos_secret_ciphertexts(
+            dns_model,
+            services_model,
+            paths,
+            placeholder_missing=not require_secret_sources,
+        ),
         homepage_model=homepage_model,
         monitoring_model=monitoring_model,
         managed_hosts_model=managed_hosts_model,
@@ -273,13 +280,18 @@ def _load_disko_sources(
 
 
 def _load_nixos_secret_ciphertexts(
-    dns_model: DnsModel, services_model: ServicesModel, paths: ProjectPaths
+    dns_model: DnsModel,
+    services_model: ServicesModel,
+    paths: ProjectPaths,
+    placeholder_missing: bool = False,
 ) -> dict[str, str]:
     """Read the encrypted SOPS sources referenced by NixOS hosts' services,
     verbatim, for staging into the flake tree (T-087). Ciphertext only -- the
     render never sees plaintext (Secrets ADR); decryption happens on the host
     (the medusa-secrets unit, the T-080 seam). Missing files are left out;
-    normalize_nixos turns that into a clear diagnostic."""
+    normalize_nixos turns that into a clear diagnostic -- unless
+    ``placeholder_missing`` stands an empty ciphertext in, for the one caller
+    that must load before a secret exists (``sops-config``)."""
     nixos_names = {host.name for host in dns_model.hosts_by_platform("nixos")}
     ciphertexts: dict[str, str] = {}
     for source in services_model.secret_sources:
@@ -291,6 +303,8 @@ def _load_nixos_secret_ciphertexts(
         path = paths.secrets_dir / source.source.removeprefix("secrets/")
         if path.is_file():
             ciphertexts[source.source] = path.read_text(encoding="utf-8")
+        elif placeholder_missing:
+            ciphertexts[source.source] = ""
     return ciphertexts
 
 
@@ -660,6 +674,28 @@ def vm_definitions(
             f"{vm['name']}\t{vm['memory_mib']}\t{vm['disk_path']}\t"
             f"{','.join(vm['passthrough'])}"
         )
+
+
+@app.command("sops-config", rich_help_panel=_PIPELINE_PANEL)
+def sops_config(root: Path | None = ROOT_OPTION) -> None:
+    """Print the generated .sops.yaml without requiring the secret files.
+
+    A secret is created with this config (it carries the recipients of the
+    hosts that reference it), so it must be obtainable before the secret
+    exists -- every other command fails on a referenced secret that is
+    missing. Use: ``medusa sops-config > /tmp/sops.yaml`` then
+    ``sops --config /tmp/sops.yaml secrets/<path>.sops.yaml``."""
+    paths = _paths(root)
+    try:
+        loaded = _load_all(
+            paths, on_diagnostics=lambda _: None, require_secret_sources=False
+        )
+    except (ValidationError, ValueError, NotImplementedError) as error:
+        _fail(str(error))
+    files = render_sops_config(
+        loaded.sops_model, paths.templates_dir, paths.generated_dir
+    )
+    typer.echo(files[paths.generated_dir / ".sops.yaml"], nl=False)
 
 
 @app.command("nixos-flake", rich_help_panel=_PIPELINE_PANEL)

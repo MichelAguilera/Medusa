@@ -111,6 +111,8 @@ class NixosNfsServer(BaseModel):
     # id (a changed hostid makes `zpool import` demand -f). None when no
     # pool (no ZFS module, no requirement).
     host_id: str | None
+    # zfs.zfs_arc_max kernel parameter; None keeps the ZFS default.
+    zfs_arc_max_bytes: int | None = None
 
 
 class NixosStagedConfig(BaseModel):
@@ -282,6 +284,8 @@ class NixosHost(BaseModel):
     boot_bios_device: str | None
     # NVIDIA driver + container GPU runtime (CDI) on this host. See T-128.
     nvidia_gpu: bool = False
+    # Tailscale with these advertised routes; None = no Tailscale.
+    tailscale_routes: tuple[str, ...] | None = None
     # system.stateVersion -- the release this host was installed with, pinned for
     # life. See T-078.
     state_version: str

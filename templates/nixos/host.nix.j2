@@ -188,6 +188,9 @@
   # ZFS module requires it; must be stable -- a changed hostid forces
   # `zpool import -f` (derived from the host name in normalize, T-096).
   networking.hostId = "{{ host.nfs.host_id }}";
+{% if host.nfs.zfs_arc_max_bytes %}
+  boot.kernelParams = [ "zfs.zfs_arc_max={{ host.nfs.zfs_arc_max_bytes }}" ];
+{% endif %}
 {% endif %}
   services.nfs.server.enable = true;
   services.nfs.server.exports = builtins.readFile ../storage/{{ host.name }}/medusa.exports;
@@ -216,6 +219,16 @@
   hardware.nvidia.open = true;
   hardware.nvidia.nvidiaSettings = false;
   hardware.nvidia-container-toolkit.enable = true;
+{% endif %}
+{% if host.tailscale_routes is not none %}
+
+  # ---- Tailscale ------------------------------------------------------------
+  # Login is a one-time `tailscale up` on the host; state persists.
+  services.tailscale.enable = true;
+{% if host.tailscale_routes %}
+  services.tailscale.useRoutingFeatures = "server";
+  services.tailscale.extraSetFlags = [ "--advertise-routes={{ host.tailscale_routes | join(',') }}" ];
+{% endif %}
 {% endif %}
 {% if host.node_exporter_port %}
 

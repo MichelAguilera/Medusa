@@ -73,6 +73,8 @@ class HostRecord(BaseModel):
     nixos_guest: str = "vm"
     # GPU driver for a nixos host ("nvidia"), carried verbatim. See T-128.
     nixos_gpu: str | None = None
+    # Routes advertised to the tailnet; None = not on the tailnet.
+    tailscale_routes: tuple[str, ...] | None = None
     # Whether render stages an operator-authored disko config for this host's
     # nixos-anywhere bootstrap. See T-078.
     nixos_disko: bool = False

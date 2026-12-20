@@ -4,6 +4,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from medusa.inventory.sizes import parse_size_mib
+
 
 class ZoneInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -216,19 +218,25 @@ def resolve_host_network(
     )
 
 
-_SIZE_UNITS_MIB = {"M": 1, "G": 1024, "T": 1024 * 1024}
 _PCI_ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 
 
-def parse_size_mib(value: str) -> int:
-    """``24G`` / ``512M`` / ``1T`` as mebibytes."""
-    text = value.strip().upper()
-    if len(text) < 2 or text[-1] not in _SIZE_UNITS_MIB or not text[:-1].isdigit():
-        raise ValueError(f"size must be a whole number with M, G or T (got {value!r})")
-    amount = int(text[:-1])
-    if amount < 1:
-        raise ValueError(f"size must be positive (got {value!r})")
-    return amount * _SIZE_UNITS_MIB[text[-1]]
+class TailscaleInventory(BaseModel):
+    """Joins the host to the operator's tailnet. The login is a one-time
+    `tailscale up` on the host; Medusa holds no tailnet credential."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Networks this host routes for the tailnet (a subnet router), as CIDRs.
+    advertise_routes: list[str] = Field(default_factory=list)
+
+    @field_validator("advertise_routes")
+    @classmethod
+    def validate_advertise_routes(cls, value: list[str]) -> list[str]:
+        routes = [str(IPv4Network(item.strip())) for item in value]
+        if len(set(routes)) != len(routes):
+            raise ValueError("advertise_routes cannot contain duplicates")
+        return routes
 
 
 class HypervisorInventory(BaseModel):
@@ -353,6 +361,8 @@ class HostInventory(BaseModel):
     # GPU driver + container GPU runtime for this host (T-128). nixos-only;
     # an lxc guest has no kernel of its own to load the driver into.
     nixos_gpu: Literal["nvidia"] | None = None
+    # Tailnet membership, optionally as a subnet router. nixos-only.
+    tailscale: TailscaleInventory | None = None
     # This host runs VMs (T-128). Independent of platform: an unmanaged
     # workstation can be a node.
     hypervisor: HypervisorInventory | None = None
@@ -488,6 +498,10 @@ class HostInventory(BaseModel):
             if self.nixos_gpu is not None:
                 raise ValueError(
                     f"host {self.name}: nixos_gpu requires platform: nixos"
+                )
+            if self.tailscale is not None:
+                raise ValueError(
+                    f"host {self.name}: tailscale requires platform: nixos"
                 )
             if self.nixos_guest != "vm":
                 raise ValueError(

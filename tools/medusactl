@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.50.0"
+VERSION="0.51.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -1564,8 +1564,19 @@ _vm_apply() {
                     || { rm -f "$new"; fail "vm apply: refusing to define '$vm' without a terminal to confirm on (pass --yes)"; }
                 confirm "Define $vm on $node" "n" || { rm -f "$new"; info "$vm: skipped"; continue; }
             fi
-            "${VIRSH[@]}" define --validate "$new" >/dev/null \
-                || { rm -f "$new"; fail "vm apply: libvirt rejected the definition of '$vm'"; }
+            # libvirt identifies a domain by UUID: without the existing one a
+            # changed definition is taken for a second domain of the same name.
+            local define_file uuid
+            define_file=$(mktemp)
+            uuid=$("${VIRSH[@]}" domuuid "$vm" 2>/dev/null || true)
+            if [[ -n "$uuid" ]]; then
+                sed "s|^  <name>$vm</name>\$|  <name>$vm</name>\n  <uuid>$uuid</uuid>|" "$new" > "$define_file"
+            else
+                cp "$new" "$define_file"
+            fi
+            "${VIRSH[@]}" define --validate "$define_file" >/dev/null \
+                || { rm -f "$new" "$define_file"; fail "vm apply: libvirt rejected the definition of '$vm'"; }
+            rm -f "$define_file"
             cp "$new" "$applied"
             info "$vm: defined$([[ "$(_vm_state "$vm")" == "running" ]] && printf ' (takes effect at its next start)')"
         fi
