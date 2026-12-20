@@ -61,6 +61,7 @@ from medusa.model.homepage import HomepageModel
 from medusa.model.hosts import ManagedHostsModel
 from medusa.model.monitoring import MonitoringModel
 from medusa.model.native import NativeModel
+from medusa.model.libvirt import LibvirtModel
 from medusa.model.nixos import NixosModel
 from medusa.model.normalize import (
     normalize_managed_hosts,
@@ -70,6 +71,7 @@ from medusa.model.normalize import (
     resolve_auth_secrets,
     normalize_monitoring,
     normalize_native,
+    normalize_libvirt,
     normalize_nixos,
     normalize_services,
     normalize_sops,
@@ -86,6 +88,7 @@ from medusa.render.egress import render_egress
 from medusa.render.coredns import render_coredns
 from medusa.render.docs import render_docs
 from medusa.render.homepage import render_homepage
+from medusa.render.libvirt import render_libvirt
 from medusa.render.monitoring import render_monitoring
 from medusa.render.nginx import render_nginx
 from medusa.render.nixos import render_nixos, stage_nixos_configs
@@ -137,6 +140,7 @@ class _Inventory:
     managed_hosts_model: ManagedHostsModel
     native_model: NativeModel
     nixos_model: NixosModel
+    libvirt_model: LibvirtModel
     sops_model: SopsConfigModel
 
 
@@ -161,7 +165,8 @@ def _load_all(
     on_diagnostics: DiagnosticHandler = lambda _: None,
     use_flake_lock: bool = True,
 ) -> _Inventory:
-    dns_model = normalize_dns(parse_dns_inventory(load_yaml(paths.dns_inventory)))
+    dns_inventory = parse_dns_inventory(load_yaml(paths.dns_inventory))
+    dns_model = normalize_dns(dns_inventory)
     storage_inventory = parse_storage_inventory(
         load_optional_yaml(paths.storage_inventory)
     )
@@ -236,6 +241,7 @@ def _load_all(
         managed_hosts_model=managed_hosts_model,
         native_model=native_model,
         nixos_model=nixos_model,
+        libvirt_model=normalize_libvirt(dns_inventory),
         sops_model=sops_model,
     )
 
@@ -342,6 +348,7 @@ def _render(loaded: _Inventory) -> dict[Path, str]:
         **render_sops_config(loaded.sops_model, templates_dir, generated_dir),
         **render_storage_manifest(loaded.storage_model, templates_dir, generated_dir),
         **render_nixos(loaded.nixos_model, templates_dir, generated_dir),
+        **render_libvirt(loaded.libvirt_model, templates_dir, generated_dir),
         **render_docs(
             loaded.dns_model,
             services_model,
@@ -607,6 +614,52 @@ def nixos_deploy_plan(
     for entry in plan:
         reachability = "critical" if entry["critical"] else "optional"
         typer.echo(f"{entry['name']}\t{entry['target']}\t{reachability}")
+
+
+@app.command("vm-definitions", rich_help_panel=_PIPELINE_PANEL)
+def vm_definitions(
+    node: str = typer.Option(..., "--node", help="Node whose VMs to list."),
+    root: Path | None = ROOT_OPTION,
+    json_output: bool = JSON_OPTION,
+) -> None:
+    """Emit the VM definitions a libvirt node applies to itself (T-128).
+
+    Tab-separated ``<vm>\\t<memory MiB>\\t<disk path>\\t<devices,...>`` per VM;
+    ``--json`` adds the rendered definition and the disk size, which is what
+    ``medusactl vm`` consumes.
+    """
+    paths = _paths(root)
+    try:
+        loaded = _load_all(paths, on_diagnostics=lambda _: None)
+    except (ValidationError, ValueError, NotImplementedError) as error:
+        _fail(str(error))
+
+    rendered = render_libvirt(
+        loaded.libvirt_model, paths.templates_dir, paths.generated_dir
+    )
+    vms = [
+        {
+            "name": domain.name,
+            "memory_mib": domain.memory_mib,
+            "disk_path": domain.disk_path,
+            "disk_size_mib": domain.disk_size_mib,
+            "installer_iso": domain.installer_iso,
+            "passthrough": [device.address for device in domain.passthrough],
+            "definition": rendered[
+                paths.generated_dir / "libvirt" / domain.node / f"{domain.name}.xml"
+            ],
+        }
+        for domain in loaded.libvirt_model.domains
+        if domain.node == node
+    ]
+    if json_output:
+        _emit_json({"node": node, "vms": vms})
+        return
+    for vm in vms:
+        typer.echo(
+            f"{vm['name']}\t{vm['memory_mib']}\t{vm['disk_path']}\t"
+            f"{','.join(vm['passthrough'])}"
+        )
 
 
 @app.command("nixos-flake", rich_help_panel=_PIPELINE_PANEL)

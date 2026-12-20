@@ -1,3 +1,4 @@
+import re
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Literal, Self
 
@@ -215,6 +216,96 @@ def resolve_host_network(
     )
 
 
+_SIZE_UNITS_MIB = {"M": 1, "G": 1024, "T": 1024 * 1024}
+_PCI_ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+
+def parse_size_mib(value: str) -> int:
+    """``24G`` / ``512M`` / ``1T`` as mebibytes."""
+    text = value.strip().upper()
+    if len(text) < 2 or text[-1] not in _SIZE_UNITS_MIB or not text[:-1].isdigit():
+        raise ValueError(f"size must be a whole number with M, G or T (got {value!r})")
+    amount = int(text[:-1])
+    if amount < 1:
+        raise ValueError(f"size must be positive (got {value!r})")
+    return amount * _SIZE_UNITS_MIB[text[-1]]
+
+
+class HypervisorInventory(BaseModel):
+    """A host that runs VMs declared with ``vm.node`` (T-128). ``libvirt`` is
+    a workstation or server driving QEMU/KVM through libvirtd; the node
+    applies its own rendered definitions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["libvirt"]
+    # Host bridge the node's VMs attach to; the node's own config creates it.
+    bridge: str
+    # Absolute directory for disk images and the installer ISO.
+    storage: str
+    # Physical RAM; when set, the node's VM memory total is validated
+    # against it.
+    memory: str | None = None
+
+    @field_validator("bridge")
+    @classmethod
+    def validate_bridge(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", value):
+            raise ValueError(f"hypervisor.bridge is not an interface name: {value!r}")
+        return value
+
+    @field_validator("storage")
+    @classmethod
+    def validate_storage(cls, value: str) -> str:
+        if not value.startswith("/") or value != value.rstrip("/") or " " in value:
+            raise ValueError(
+                f"hypervisor.storage must be an absolute path without a "
+                f"trailing slash or spaces (got {value!r})"
+            )
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def validate_memory(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_size_mib(value)
+        return value
+
+
+class VmInventory(BaseModel):
+    """The VM shell of a host: where it runs and what it is given (T-128,
+    shared with T-100)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node: str
+    cores: int = Field(ge=1)
+    memory: str
+    disk: str
+    # Host PCI devices handed to the VM (``0000:01:00.0``). The VM holds them
+    # while it runs; stopping it returns them to the node.
+    passthrough: list[str] = Field(default_factory=list)
+
+    @field_validator("memory", "disk")
+    @classmethod
+    def validate_size(cls, value: str) -> str:
+        parse_size_mib(value)
+        return value
+
+    @field_validator("passthrough")
+    @classmethod
+    def validate_passthrough(cls, value: list[str]) -> list[str]:
+        for address in value:
+            if not _PCI_ADDRESS.fullmatch(address):
+                raise ValueError(
+                    f"vm.passthrough entries are full PCI addresses like "
+                    f"0000:01:00.0 (got {address!r})"
+                )
+        if len(set(value)) != len(value):
+            raise ValueError("vm.passthrough cannot contain duplicates")
+        return value
+
+
 class HostInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -259,6 +350,14 @@ class HostInventory(BaseModel):
     # "lxc" gets no agent and cannot use disko (a container has no block
     # device); "physical" gets no agent but can use disko. nixos-only.
     nixos_guest: Literal["vm", "lxc", "physical"] = "vm"
+    # GPU driver + container GPU runtime for this host (T-128). nixos-only;
+    # an lxc guest has no kernel of its own to load the driver into.
+    nixos_gpu: Literal["nvidia"] | None = None
+    # This host runs VMs (T-128). Independent of platform: an unmanaged
+    # workstation can be a node.
+    hypervisor: HypervisorInventory | None = None
+    # VM shell for this host; requires a NixOS vm guest (T-128).
+    vm: VmInventory | None = None
     # Opt into Medusa-staged disko partitioning for the nixos-anywhere
     # bootstrap (T-078). The operator authors the disko layout -- disk layout
     # is operator territory (T-071/T-072) -- and render stages it verbatim
@@ -386,6 +485,10 @@ class HostInventory(BaseModel):
                 raise ValueError(
                     f"host {self.name}: nixos_disko requires platform: nixos"
                 )
+            if self.nixos_gpu is not None:
+                raise ValueError(
+                    f"host {self.name}: nixos_gpu requires platform: nixos"
+                )
             if self.nixos_guest != "vm":
                 raise ValueError(
                     f"host {self.name}: nixos_guest is only meaningful for "
@@ -417,6 +520,20 @@ class HostInventory(BaseModel):
                     f"host {self.name}: nixos_boot_device must be an absolute "
                     f"/dev path (got {self.nixos_boot_device!r})"
                 )
+        if self.vm is not None and (
+            self.platform != "nixos" or self.nixos_guest != "vm"
+        ):
+            raise ValueError(
+                f"host {self.name}: vm requires platform: nixos and "
+                f"nixos_guest: vm"
+            )
+        if self.vm is not None and self.vm.node == self.name:
+            raise ValueError(f"host {self.name}: a VM cannot be its own node")
+        if self.nixos_gpu is not None and self.nixos_guest == "lxc":
+            raise ValueError(
+                f"host {self.name}: nixos_gpu cannot apply to an lxc guest "
+                f"(the container runs on the host kernel)"
+            )
         if self.nixos_disko and self.nixos_guest == "lxc":
             raise ValueError(
                 f"host {self.name}: nixos_disko cannot apply to an lxc guest -- "
@@ -482,6 +599,35 @@ class DnsInventory(BaseModel):
     # image is emitted. Public keys only.
     nixos_installer_keys: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_vm_nodes(self) -> Self:
+        hosts = {host.name: host for host in self.hosts}
+        allocated: dict[str, int] = {}
+        for host in self.hosts:
+            if host.vm is None:
+                continue
+            node = hosts.get(host.vm.node)
+            if node is None:
+                raise ValueError(
+                    f"host {host.name}: vm.node references unknown host "
+                    f"{host.vm.node!r}"
+                )
+            if node.hypervisor is None:
+                raise ValueError(
+                    f"host {host.name}: vm.node {node.name!r} declares no "
+                    f"hypervisor"
+                )
+            allocated[node.name] = allocated.get(node.name, 0) + parse_size_mib(
+                host.vm.memory
+            )
+        for name, total in allocated.items():
+            declared = hosts[name].hypervisor.memory
+            if declared is not None and total > parse_size_mib(declared):
+                raise ValueError(
+                    f"node {name}: its VMs are given {total} MiB but the node "
+                    f"declares {parse_size_mib(declared)} MiB"
+                )
+        return self
     @model_validator(mode="after")
     def validate_zone_redirects(self) -> Self:
         zones = {zone.name: zone for zone in self.zones}

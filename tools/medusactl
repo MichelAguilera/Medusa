@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.48.0"
+VERSION="0.49.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -58,6 +58,7 @@ Usage:
     medusactl compose <up|down|restart|pull|list> [stack]
                       [--service <name>] [--host <pattern>] [--check] [--pull]
     medusactl dcv [host]   (container TUI for one stack host, run on the seat)
+    medusactl vm <apply|start|stop|status> [vm]   (VMs hosted on this machine)
     medusactl exec <program> [args...]   (alias -e; run a registered program)
 
   Hosts:
@@ -1439,6 +1440,199 @@ $(awk -F'\t' '{print "  " $2}' <<<"$matches")"
     fi
 }
 
+# --- VMs hosted on this machine (T-128) --------------------------------------
+#
+# Runs ON the node: its VMs are this machine's libvirt domains, and the node
+# applies its own definitions -- the controller holds no credential here.
+VIRSH=(virsh -c qemu:///system)
+VM_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/medusa/vm"
+
+_vm_require_libvirt() {
+    command -v virsh >/dev/null 2>&1 || fail "vm: virsh not found; this verb runs on a libvirt node"
+    "${VIRSH[@]}" uri >/dev/null 2>&1 \
+        || fail "vm: cannot reach libvirt (is libvirtd running, and are you in the libvirtd group?)"
+}
+
+_vm_state() {
+    "${VIRSH[@]}" domstate "$1" 2>/dev/null || echo "undefined"
+}
+
+# Host PCI addresses the domain is given, one per line, read from its own
+# definition so start/stop/status need no controller.
+_vm_passthrough() {
+    "${VIRSH[@]}" dumpxml --inactive "$1" --xpath "//hostdev[@type='pci']/source/address" 2>/dev/null \
+        | sed -nE "s/.*domain=[\"']0x([0-9a-f]{4})[\"'] bus=[\"']0x([0-9a-f]{2})[\"'] slot=[\"']0x([0-9a-f]{2})[\"'] function=[\"']0x([0-7])[\"'].*/\1:\2:\3.\4/p"
+}
+
+_vm_device_driver() {
+    local link
+    link=$(readlink "${MEDUSACTL_SYSFS:-/sys}/bus/pci/devices/$1/driver" 2>/dev/null) || { echo "none"; return 0; }
+    basename "$link"
+}
+
+# A device its host driver still has open cannot be detached: the detach
+# blocks inside the kernel, uninterruptibly, wedging libvirtd and host
+# shutdown with it. The open-count rule is per driver; nvidia is the known
+# one (module refcount above its dependent-module count = a process holds
+# the device).
+_vm_device_busy() {
+    local sysfs="${MEDUSACTL_SYSFS:-/sys}"
+    case "$(_vm_device_driver "$1")" in
+        nvidia)
+            local refs holders
+            refs=$(cat "$sysfs/module/nvidia/refcnt" 2>/dev/null || echo 0)
+            holders=$(find "$sysfs/module/nvidia/holders" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+            [[ "$refs" -gt "$holders" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_vm_status_line() {
+    local vm=$1 addr devices=""
+    while IFS= read -r addr; do
+        [[ -n "$addr" ]] || continue
+        devices+="${devices:+,}${addr}=$(_vm_device_driver "$addr")"
+    done < <(_vm_passthrough "$vm")
+    printf '%s\t%s\t%s\n' "$vm" "$(_vm_state "$vm")" "$devices"
+}
+
+_vm_apply() {
+    local only=${1:-} assume_yes=${2:-0}
+    load_config
+    command -v qemu-img >/dev/null 2>&1 || fail "vm apply: qemu-img not found"
+    local node payload
+    node=$(tr -d '[:space:]' < /proc/sys/kernel/hostname)
+    payload=$(remote_medusa_json vm-definitions --node "$node" --json) \
+        || fail "vm apply: could not fetch the VM definitions for node '$node' from the controller"
+    local names
+    names=$(jq -r '.vms[].name' <<< "$payload")
+    [[ -n "$names" ]] || { info "no VMs are declared on node '$node'"; return 0; }
+    [[ -z "$only" ]] || grep -qx -- "$only" <<< "$names" \
+        || fail "vm apply: '$only' is not declared on node '$node' (declared: $(paste -sd' ' <<< "$names"))"
+    mkdir -p "$VM_STATE_DIR"
+    local vm new applied disk size iso
+    while IFS= read -r vm; do
+        [[ -z "$only" || "$vm" == "$only" ]] || continue
+        new=$(mktemp)
+        jq -r --arg vm "$vm" '.vms[] | select(.name == $vm) | .definition' <<< "$payload" > "$new"
+        disk=$(jq -r --arg vm "$vm" '.vms[] | select(.name == $vm) | .disk_path' <<< "$payload")
+        size=$(jq -r --arg vm "$vm" '.vms[] | select(.name == $vm) | .disk_size_mib' <<< "$payload")
+        iso=$(jq -r --arg vm "$vm" '.vms[] | select(.name == $vm) | .installer_iso' <<< "$payload")
+        applied="$VM_STATE_DIR/$vm.xml"
+        if [[ -f "$applied" && "$(_vm_state "$vm")" != "undefined" ]] && cmp -s "$applied" "$new"; then
+            info "$vm: definition unchanged"
+        else
+            printf "%s==>%s vm apply %s\n" "$color_blue" "$color_reset" "$vm" >&2
+            if [[ -f "$applied" ]]; then
+                diff -u --label applied --label rendered "$applied" "$new" >&2 || true
+            else
+                cat "$new" >&2
+            fi
+            if [[ "$assume_yes" -ne 1 ]]; then
+                [[ -t 0 ]] || { rm -f "$new"; fail "vm apply: refusing to define '$vm' without a terminal to confirm on (pass --yes)"; }
+                confirm "Define this VM on $node" "n" || { rm -f "$new"; info "$vm: skipped"; continue; }
+            fi
+            "${VIRSH[@]}" define --validate "$new" >/dev/null \
+                || { rm -f "$new"; fail "vm apply: libvirt rejected the definition of '$vm'"; }
+            cp "$new" "$applied"
+            info "$vm: defined$([[ "$(_vm_state "$vm")" == "running" ]] && printf ' (takes effect at its next start)')"
+        fi
+        rm -f "$new"
+        if [[ ! -e "$disk" ]]; then
+            mkdir -p "$(dirname "$disk")"
+            qemu-img create -q -f qcow2 "$disk" "${size}M" \
+                || fail "vm apply: could not create the disk $disk"
+            info "$vm: created empty disk $disk (${size} MiB)"
+            [[ -e "$iso" ]] || info "$vm: for the first boot, place the installer image at $iso (medusactl build-installer)"
+        fi
+    done <<< "$names"
+}
+
+cmd_vm() {
+    local action=${1:-}
+    if [[ -z "$action" || "$action" == "--help" || "$action" == "-h" ]]; then
+        cat <<EOF
+medusactl vm <apply|start|stop|status> [vm] — VMs hosted on THIS machine.
+
+Run on the node (a workstation or server running libvirt). The inventory
+declares a host's VM shell with 'vm:' and the node with 'hypervisor:'.
+
+  apply [vm] [--yes]   Fetch this node's rendered definitions, show what
+                       changes, and define them in libvirt. Creates a
+                       missing disk. Never starts or stops a VM.
+  start <vm>           Start the VM. Refuses if a passthrough device is
+                       still in use on this machine.
+  stop <vm> [--force]  Shut the VM down and wait; its passthrough devices
+                       return to this machine. --force powers it off.
+  status [vm]          <vm> <state> <device=driver,...> per VM.
+EOF
+        return 0
+    fi
+    shift
+    _vm_require_libvirt
+    local vm="" flag_yes=0 flag_force=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --yes) flag_yes=1 ;;
+            --force) flag_force=1 ;;
+            -*) fail "vm $action: unknown option '$1'" ;;
+            *) [[ -z "$vm" ]] || fail "vm $action: unexpected argument '$1'"; vm=$1 ;;
+        esac
+        shift
+    done
+    case "$action" in
+        apply)
+            _vm_apply "$vm" "$flag_yes"
+            ;;
+        status)
+            if [[ -n "$vm" ]]; then
+                _vm_status_line "$vm"
+            else
+                local f
+                for f in "$VM_STATE_DIR"/*.xml; do
+                    [[ -e "$f" ]] || continue
+                    _vm_status_line "$(basename "$f" .xml)"
+                done
+            fi
+            ;;
+        start)
+            [[ -n "$vm" ]] || fail "vm start: a <vm> is required"
+            [[ "$(_vm_state "$vm")" != "undefined" ]] || fail "vm start: '$vm' is not defined here (run 'medusactl vm apply')"
+            [[ "$(_vm_state "$vm")" != "running" ]] || { info "$vm is already running"; return 0; }
+            local addr busy=""
+            while IFS= read -r addr; do
+                [[ -n "$addr" ]] || continue
+                ! _vm_device_busy "$addr" || busy+="${busy:+, }$addr"
+            done < <(_vm_passthrough "$vm")
+            [[ -z "$busy" ]] \
+                || fail "vm start: $busy is still in use on this machine; close the programs using it and retry. Starting now would hang the handover."
+            "${VIRSH[@]}" start "$vm" >/dev/null || fail "vm start: libvirt could not start '$vm'"
+            info "$vm started"
+            ;;
+        stop)
+            [[ -n "$vm" ]] || fail "vm stop: a <vm> is required"
+            [[ "$(_vm_state "$vm")" == "running" ]] || { info "$vm is not running"; return 0; }
+            if [[ "$flag_force" -eq 1 ]]; then
+                "${VIRSH[@]}" destroy "$vm" >/dev/null || fail "vm stop: could not power off '$vm'"
+            else
+                "${VIRSH[@]}" shutdown "$vm" >/dev/null || fail "vm stop: could not ask '$vm' to shut down"
+                local waited=0
+                while [[ "$(_vm_state "$vm")" == "running" ]]; do
+                    [[ "$waited" -lt "${MEDUSACTL_VM_STOP_TIMEOUT:-120}" ]] \
+                        || fail "vm stop: '$vm' is still running after ${waited}s; rerun with --force to power it off"
+                    sleep 2
+                    waited=$((waited + 2))
+                done
+            fi
+            info "$vm stopped"
+            ;;
+        *)
+            fail "vm: unknown action '$action' (apply|start|stop|status)"
+            ;;
+    esac
+}
+
 # --- NixOS deploy dispatch (T-075) ------------------------------------------
 #
 # The fleet partition is the tested `medusa nixos-deploy-plan`: one
@@ -1558,7 +1752,7 @@ while IFS=$'\t' read -r host target reach; do
             echo "RESULT $host failed"
             rc=1
         else
-            echo "RESULT $host ok"
+            printf '\nRESULT %s ok\n' "$host"
         fi
         continue
     fi
@@ -1604,7 +1798,7 @@ while IFS=$'\t' read -r host target reach; do
         echo "RESULT $host failed"
         rc=1
     else
-        echo "RESULT $host ok"
+        printf '\nRESULT %s ok\n' "$host"
     fi
 done <<< "$plan"
 exit $rc
@@ -2368,7 +2562,7 @@ _medusactl_complete() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="status controller-status shell check render deploy compose dcv exec add-target install-nixos-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
+    commands="status controller-status shell check render deploy compose dcv vm exec add-target install-nixos-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
 
     if [[ "$COMP_CWORD" -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -2423,6 +2617,7 @@ _medusactl() {
         'compose:bring managed Compose stacks up or down'
         'add-target:add a host to inventory'
         'dcv:open the dcv container TUI on a stack host (via the seat)'
+        'vm:apply, start, stop or inspect VMs hosted on this machine'
         'exec:run a program registered in the inventory inside its container'
         'install-nixos-target:first-time NixOS install via nixos-anywhere'
         'build-installer:build the installer ISO on the seat'
@@ -2509,6 +2704,7 @@ complete -c medusactl -n '__fish_use_subcommand' -a 'render' -d 'Run medusa rend
 complete -c medusactl -n '__fish_use_subcommand' -a 'deploy' -d 'Run controller deployment'
 complete -c medusactl -n '__fish_use_subcommand' -a 'compose' -d 'Bring managed Compose stacks up or down'
 complete -c medusactl -n '__fish_use_subcommand' -a 'dcv' -d 'Open the dcv container TUI on a stack host'
+complete -c medusactl -n '__fish_use_subcommand' -a 'vm' -d 'Manage VMs hosted on this machine'
 complete -c medusactl -n '__fish_use_subcommand' -a 'exec' -d 'Run a program registered in the inventory'
 complete -c medusactl -n '__fish_use_subcommand' -a 'add-target' -d 'Add a host to inventory and apply bootstrap blocks'
 complete -c medusactl -n '__fish_use_subcommand' -a 'remove-target' -d 'Strip a host from inventory + bootstrap blocks'
@@ -2904,6 +3100,10 @@ case "${1:-}" in
     compose)
         shift
         cmd_compose "$@"
+        ;;
+    vm)
+        shift
+        cmd_vm "$@"
         ;;
     dcv)
         shift

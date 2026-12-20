@@ -280,6 +280,8 @@ class NixosHost(BaseModel):
     # /dev/vda) on firmware with no UEFI. None -> systemd-boot/EFI. Only
     # meaningful when boot_loader is true.
     boot_bios_device: str | None
+    # NVIDIA driver + container GPU runtime (CDI) on this host. See T-128.
+    nvidia_gpu: bool = False
     # system.stateVersion -- the release this host was installed with, pinned for
     # life. See T-078.
     state_version: str

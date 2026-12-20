@@ -512,6 +512,9 @@ class ServiceInventory(BaseModel):
     # (see StackInventory); the effective value is resolved by `resolve_egress`.
     # See T-066.
     egress: Literal["direct", "tunnel"] | None = None
+    # Request the host GPU for this container; the host must set nixos_gpu
+    # (T-128).
+    gpu: bool = False
     compose: ComposeInventory | None = None
     use: list[str] = Field(default_factory=list)
     image: str | None = None

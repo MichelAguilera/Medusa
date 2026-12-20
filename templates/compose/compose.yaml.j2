@@ -48,6 +48,10 @@ services:
       - {{ volume | tojson }}
 {% endfor %}
 {% endif %}
+{% if service.gpu %}
+    devices:
+      - nvidia.com/gpu=all
+{% endif %}
 {% if service.shm_size %}
     shm_size: {{ service.shm_size | tojson }}
 {% endif %}

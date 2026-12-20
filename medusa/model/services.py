@@ -70,6 +70,7 @@ class ComposeService(BaseModel):
     hostname: str | None
     data_owner: str | None
     egress: Literal["direct", "tunnel"]
+    gpu: bool = False
     # Container DNS servers. Empty for direct services. Tunneled services point
     # at the egress gateway's split resolver so external lookups exit via the
     # tunnel while `.lan` stays local. See T-066.

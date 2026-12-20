@@ -8,6 +8,7 @@ from medusa.inventory.dns import (
     DnsInventory,
     HostInventory,
     NetworkConfig,
+    parse_size_mib,
     resolve_host_network,
 )
 from medusa.inventory.homepage import HomepageInventory
@@ -29,6 +30,7 @@ from medusa.model.compose import (
 from medusa.model.coredns import CorednsModel
 from medusa.model.dns import DnsModel, DnsZone, HostNetwork, HostRecord
 from medusa.model.homepage import HomepageCard, HomepageGroup, HomepageModel
+from medusa.model.libvirt import LibvirtDomain, LibvirtModel, PciDevice
 from medusa.model.hosts import BootstrapHost, ManagedHost, ManagedHostsModel
 from medusa.model.monitoring import (
     NODE_EXPORTER_PORT,
@@ -140,6 +142,7 @@ def normalize_dns(inventory: DnsInventory) -> DnsModel:
             state=host.state,
             critical=host.critical,
             nixos_guest=host.nixos_guest,
+            nixos_gpu=host.nixos_gpu,
             nixos_disko=host.nixos_disko,
             nixos_boot_device=host.nixos_boot_device,
             nixos_admin_keys=tuple(host.nixos_admin_keys),
@@ -780,6 +783,7 @@ def normalize_nixos(
             qemu_guest_agent=host.nixos_guest == "vm",
             boot_loader=host.nixos_guest != "lxc",
             boot_bios_device=host.nixos_boot_device,
+            nvidia_gpu=host.nixos_gpu == "nvidia",
             state_version=host.nixos_state_version or DEFAULT_NIXOS_STATE_VERSION,
             admin_user=host.deploy_user,
             admin_keys=host.nixos_admin_keys,
@@ -1348,6 +1352,18 @@ def normalize_services(
         raise ValueError(
             f"services target unmanaged hosts (no platform): {formatted}. "
             f"Set platform on the host record or move the services."
+        )
+
+    gpu_by_host = {host.name: host.nixos_gpu for host in dns_model.hosts}
+    gpu_less = sorted(
+        f"{service.id} (host {service.host})"
+        for service in services
+        if service.gpu and gpu_by_host[service.host] is None
+    )
+    if gpu_less:
+        raise ValueError(
+            f"services request a GPU on hosts without one: "
+            f"{', '.join(gpu_less)}. Set nixos_gpu on the host record."
         )
 
     mount_index = validate_service_mount_refs(services, storage_model)
@@ -2323,4 +2339,48 @@ def _platform_hosts_from_inventory(
                 if service.compose is not None and service.name in service_names
             }
         )
+    )
+
+
+INSTALLER_ISO_NAME = "medusa-installer.iso"
+
+
+def normalize_libvirt(inventory: DnsInventory) -> LibvirtModel:
+    """Build the libvirt domains for hosts that declare ``vm`` on a libvirt
+    node, sorted by node then name (T-128)."""
+    nodes = {host.name: host.hypervisor for host in inventory.hosts}
+    domains: list[LibvirtDomain] = []
+    for host in inventory.hosts:
+        if host.vm is None:
+            continue
+        node = nodes[host.vm.node]
+        if node is None or node.kind != "libvirt":
+            continue
+        digest = hashlib.sha256(host.name.encode()).hexdigest()
+        domains.append(
+            LibvirtDomain(
+                name=host.name,
+                node=host.vm.node,
+                memory_mib=parse_size_mib(host.vm.memory),
+                vcpus=host.vm.cores,
+                disk_path=f"{node.storage}/{host.name}.qcow2",
+                disk_size_mib=parse_size_mib(host.vm.disk),
+                installer_iso=f"{node.storage}/{INSTALLER_ISO_NAME}",
+                bridge=node.bridge,
+                # 52:54:00 is the QEMU/KVM locally administered prefix.
+                mac=f"52:54:00:{digest[0:2]}:{digest[2:4]}:{digest[4:6]}",
+                passthrough=tuple(
+                    PciDevice(
+                        address=address,
+                        domain=f"0x{address[0:4]}",
+                        bus=f"0x{address[5:7]}",
+                        slot=f"0x{address[8:10]}",
+                        function=f"0x{address[11]}",
+                    )
+                    for address in host.vm.passthrough
+                ),
+            )
+        )
+    return LibvirtModel(
+        domains=tuple(sorted(domains, key=lambda domain: (domain.node, domain.name)))
     )

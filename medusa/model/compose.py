@@ -67,6 +67,7 @@ def normalize_compose_services(
                 hostname=service.compose.hostname,
                 data_owner=service.compose.data_owner,
                 egress=effective_egress,
+                gpu=service.gpu,
                 dns=dns,
                 gateway_network=gateway_network,
             )
