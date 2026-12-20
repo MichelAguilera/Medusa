@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.49.0"
+VERSION="0.49.1"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -58,7 +58,7 @@ Usage:
     medusactl compose <up|down|restart|pull|list> [stack]
                       [--service <name>] [--host <pattern>] [--check] [--pull]
     medusactl dcv [host]   (container TUI for one stack host, run on the seat)
-    medusactl vm <apply|start|stop|status> [vm]   (VMs hosted on this machine)
+    medusactl vm <apply|list|start|stop|status> [vm]   (VMs hosted on this machine)
     medusactl exec <program> [args...]   (alias -e; run a registered program)
 
   Hosts:
@@ -1553,7 +1553,7 @@ cmd_vm() {
     local action=${1:-}
     if [[ -z "$action" || "$action" == "--help" || "$action" == "-h" ]]; then
         cat <<EOF
-medusactl vm <apply|start|stop|status> [vm] — VMs hosted on THIS machine.
+medusactl vm <apply|list|start|stop|status> [vm] — VMs hosted on THIS machine.
 
 Run on the node (a workstation or server running libvirt). The inventory
 declares a host's VM shell with 'vm:' and the node with 'hypervisor:'.
@@ -1565,7 +1565,9 @@ declares a host's VM shell with 'vm:' and the node with 'hypervisor:'.
                        still in use on this machine.
   stop <vm> [--force]  Shut the VM down and wait; its passthrough devices
                        return to this machine. --force powers it off.
-  status [vm]          <vm> <state> <device=driver,...> per VM.
+  list                 Every VM applied on this machine: state, memory, and
+                       which driver holds each passthrough device.
+  status <vm>          One line for scripts: <vm> <state> <device=driver,...>.
 EOF
         return 0
     fi
@@ -1585,16 +1587,25 @@ EOF
         apply)
             _vm_apply "$vm" "$flag_yes"
             ;;
-        status)
-            if [[ -n "$vm" ]]; then
-                _vm_status_line "$vm"
-            else
-                local f
-                for f in "$VM_STATE_DIR"/*.xml; do
-                    [[ -e "$f" ]] || continue
-                    _vm_status_line "$(basename "$f" .xml)"
-                done
+        list)
+            [[ -z "$vm" ]] || fail "vm list: takes no <vm> (use 'medusactl vm status $vm')"
+            local f name state kib devices rows=""
+            for f in "$VM_STATE_DIR"/*.xml; do
+                [[ -e "$f" ]] || continue
+                name=$(basename "$f" .xml)
+                IFS=$'\t' read -r _ state devices < <(_vm_status_line "$name")
+                kib=$("${VIRSH[@]}" dominfo "$name" 2>/dev/null | awk '/^Max memory:/ { print $3 }')
+                rows+="${name}"$'\t'"${state}"$'\t'"$(( ${kib:-0} / 1048576 )) GiB"$'\t'"${devices:--}"$'\n'
+            done
+            if [[ -z "$rows" ]]; then
+                info "no VMs have been applied on this machine (run 'medusactl vm apply')"
+                return 0
             fi
+            printf 'VM\tSTATE\tMEMORY\tDEVICES\n%s' "$rows" | column -t -s $'\t'
+            ;;
+        status)
+            [[ -n "$vm" ]] || fail "vm status: a <vm> is required (use 'medusactl vm list' for all of them)"
+            _vm_status_line "$vm"
             ;;
         start)
             [[ -n "$vm" ]] || fail "vm start: a <vm> is required"
@@ -1628,7 +1639,7 @@ EOF
             info "$vm stopped"
             ;;
         *)
-            fail "vm: unknown action '$action' (apply|start|stop|status)"
+            fail "vm: unknown action '$action' (apply|list|start|stop|status)"
             ;;
     esac
 }
