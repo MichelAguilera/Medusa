@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.49.1"
+VERSION="0.49.2"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -1497,12 +1497,35 @@ _vm_status_line() {
     printf '%s\t%s\t%s\n' "$vm" "$(_vm_state "$vm")" "$devices"
 }
 
+# What a definition takes from this machine, a few lines instead of the
+# XML: memory, cores, and every <source> it names (disk images, bridges,
+# passthrough devices). A source of a kind not known here is printed raw,
+# so nothing the definition reaches for goes unlisted.
+_vm_summary() {
+    local file=$1
+    printf '    memory   %s GiB\n' "$(( $(sed -nE "s:.*<memory unit='MiB'>([0-9]+)</memory>.*:\1:p" "$file") / 1024 ))"
+    printf '    cores    %s\n' "$(sed -nE "s:.*<vcpu>([0-9]+)</vcpu>.*:\1:p" "$file")"
+    sed -nE \
+        -e "s:.*<source file='([^']*)'.*:    file     \1:p; t" \
+        -e "s:.*<source bridge='([^']*)'.*:    bridge   \1:p; t" \
+        -e "s:.*<address domain='0x([0-9a-f]{4})' bus='0x([0-9a-f]{2})' slot='0x([0-9a-f]{2})' function='0x([0-7])'.*:    device   \1\:\2\:\3.\4:p; t" \
+        -e "s:^ *(<source [^>]+>).*:    other    \1:p" \
+        "$file"
+}
+
 _vm_apply() {
-    local only=${1:-} assume_yes=${2:-0}
+    local only=${1:-} assume_yes=${2:-0} full=${3:-0}
     load_config
     command -v qemu-img >/dev/null 2>&1 || fail "vm apply: qemu-img not found"
-    local node payload
+    local node payload target
     node=$(tr -d '[:space:]' < /proc/sys/kernel/hostname)
+    target=$(ssh_target)
+    local -a ssh_opts
+    mapfile -t ssh_opts < <(ssh_base_opts)
+    # The controller acts on what was just pushed (T-037 stage D).
+    ssh -n "${ssh_opts[@]}" "$target" \
+        "git -C $(printf %q "$MEDUSA_CONTROLLER_INVENTORY_PATH") pull --ff-only --quiet" >&2 \
+        || fail "vm apply: the controller could not fast-forward its inventory"
     payload=$(remote_medusa_json vm-definitions --node "$node" --json) \
         || fail "vm apply: could not fetch the VM definitions for node '$node' from the controller"
     local names
@@ -1523,15 +1546,23 @@ _vm_apply() {
         if [[ -f "$applied" && "$(_vm_state "$vm")" != "undefined" ]] && cmp -s "$applied" "$new"; then
             info "$vm: definition unchanged"
         else
-            printf "%s==>%s vm apply %s\n" "$color_blue" "$color_reset" "$vm" >&2
-            if [[ -f "$applied" ]]; then
-                diff -u --label applied --label rendered "$applied" "$new" >&2 || true
-            else
+            if [[ "$full" -eq 1 ]]; then
+                printf "%s==>%s %s\n" "$color_blue" "$color_reset" "$vm" >&2
                 cat "$new" >&2
+            elif [[ -f "$applied" ]]; then
+                printf "%s==>%s %s: definition changed\n" "$color_blue" "$color_reset" "$vm" >&2
+                diff -u --label applied --label rendered "$applied" "$new" | tail -n +3 >&2 || true
+            else
+                printf "%s==>%s %s: new VM on %s\n" "$color_blue" "$color_reset" "$vm" "$node" >&2
+                _vm_summary "$new" >&2
+                info "(--full prints the whole definition)"
             fi
             if [[ "$assume_yes" -ne 1 ]]; then
-                [[ -t 0 ]] || { rm -f "$new"; fail "vm apply: refusing to define '$vm' without a terminal to confirm on (pass --yes)"; }
-                confirm "Define this VM on $node" "n" || { rm -f "$new"; info "$vm: skipped"; continue; }
+                # stdin is this loop's name list, so the terminal is probed
+                # directly; confirm reads /dev/tty.
+                { : < /dev/tty; } 2>/dev/null \
+                    || { rm -f "$new"; fail "vm apply: refusing to define '$vm' without a terminal to confirm on (pass --yes)"; }
+                confirm "Define $vm on $node" "n" || { rm -f "$new"; info "$vm: skipped"; continue; }
             fi
             "${VIRSH[@]}" define --validate "$new" >/dev/null \
                 || { rm -f "$new"; fail "vm apply: libvirt rejected the definition of '$vm'"; }
@@ -1543,7 +1574,7 @@ _vm_apply() {
             mkdir -p "$(dirname "$disk")"
             qemu-img create -q -f qcow2 "$disk" "${size}M" \
                 || fail "vm apply: could not create the disk $disk"
-            info "$vm: created empty disk $disk (${size} MiB)"
+            info "$vm: created empty disk $disk ($(( size / 1024 )) GiB)"
             [[ -e "$iso" ]] || info "$vm: for the first boot, place the installer image at $iso (medusactl build-installer)"
         fi
     done <<< "$names"
@@ -1558,9 +1589,12 @@ medusactl vm <apply|list|start|stop|status> [vm] — VMs hosted on THIS machine.
 Run on the node (a workstation or server running libvirt). The inventory
 declares a host's VM shell with 'vm:' and the node with 'hypervisor:'.
 
-  apply [vm] [--yes]   Fetch this node's rendered definitions, show what
-                       changes, and define them in libvirt. Creates a
-                       missing disk. Never starts or stops a VM.
+  apply [vm] [--yes] [--full]
+                       Pull the inventory on the controller, fetch this node's
+                       definitions, and define them in libvirt after showing
+                       what each takes from this machine (a diff when it
+                       changes; --full prints the whole definition). Creates
+                       a missing disk. Never starts or stops a VM.
   start <vm>           Start the VM. Refuses if a passthrough device is
                        still in use on this machine.
   stop <vm> [--force]  Shut the VM down and wait; its passthrough devices
@@ -1573,11 +1607,12 @@ EOF
     fi
     shift
     _vm_require_libvirt
-    local vm="" flag_yes=0 flag_force=0
+    local vm="" flag_yes=0 flag_force=0 flag_full=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --yes) flag_yes=1 ;;
             --force) flag_force=1 ;;
+            --full) flag_full=1 ;;
             -*) fail "vm $action: unknown option '$1'" ;;
             *) [[ -z "$vm" ]] || fail "vm $action: unexpected argument '$1'"; vm=$1 ;;
         esac
@@ -1585,7 +1620,7 @@ EOF
     done
     case "$action" in
         apply)
-            _vm_apply "$vm" "$flag_yes"
+            _vm_apply "$vm" "$flag_yes" "$flag_full"
             ;;
         list)
             [[ -z "$vm" ]] || fail "vm list: takes no <vm> (use 'medusactl vm status $vm')"
