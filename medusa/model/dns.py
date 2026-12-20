@@ -65,6 +65,8 @@ class HostRecord(BaseModel):
     # monitoring scrape targets). Declared in inventory, never detected at
     # deploy time.
     state: Literal["active", "dormant"] = "active"
+    # Deploy reachability override, carried verbatim; None = derived (T-129).
+    critical: bool | None = None
     # Guest type ("vm" | "lxc" | "physical") for a nixos host. Drives the QEMU
     # guest agent and whether disko applies; normalize_nixos derives both from
     # it. Carried verbatim; default "vm". See T-078.

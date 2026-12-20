@@ -311,6 +311,9 @@ class NixosHost(BaseModel):
     # config stays a complete picture of intent) but the deploy plan skips it
     # with a notice instead of failing on an unreachable machine.
     dormant: bool = False
+    # Resolved deploy reachability (T-129): an unreachable critical host
+    # fails the whole deploy; any other unreachable host is skipped.
+    critical: bool = False
     # Control-plane seat (T-099): set when this host is the controller. Drives
     # the control-plane block in the host module and the deploy plan's local
     # switch (the seat cannot --target-host itself). None everywhere else.

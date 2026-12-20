@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from typing import Literal, NamedTuple
 
 from medusa.inventory.auth import AuthInventory, AuthSecretsInventory
 from medusa.inventory.dns import (
@@ -137,6 +138,7 @@ def normalize_dns(inventory: DnsInventory) -> DnsModel:
             wildcard=host.wildcard,
             platform=host.platform,
             state=host.state,
+            critical=host.critical,
             nixos_guest=host.nixos_guest,
             nixos_disko=host.nixos_disko,
             nixos_boot_device=host.nixos_boot_device,
@@ -259,48 +261,38 @@ def normalize_sops(
     return SopsConfigModel(rules=tuple(rules))
 
 
-def validate_dormant_dependencies(
+class _Dependency(NamedTuple):
+    provider: str
+    kind: Literal["mount", "egress", "dns"]
+    # None for the fleet resolver, which every active managed host uses.
+    dependent: str | None
+    export_id: str | None = None
+
+
+def _active_dependencies(
     dns_model: DnsModel,
     storage_model: StorageModel,
     services_model: ServicesModel,
-) -> None:
-    """Reject a dormant host that active hosts still depend on (T-091).
-
-    Dormancy skips deploy dispatch, so an active dependent would be deployed
-    against infrastructure declared down. A documented crosscut over dns
-    (state) + storage (exports/mounts) + services (egress, coredns).
-    All-dormant dependents are fine: parking a server with all its clients is
-    a consistent declaration.
-    """
+) -> tuple[_Dependency, ...]:
+    """What active hosts need from other hosts: NFS exports, the egress
+    gateway, the fleet resolver. A documented crosscut over dns (state) +
+    storage (exports/mounts) + services (egress, coredns)."""
     dormant = {host.name for host in dns_model.hosts if host.is_dormant}
-    if not dormant:
-        return
-
-    problems: list[str] = []
+    dependencies: list[_Dependency] = []
 
     for client, mounts in storage_model.mounts_by_host:
         if client in dormant:
             continue
         for mount in mounts:
-            if mount.server in dormant:
-                problems.append(
-                    f"active host '{client}' mounts export "
-                    f"'{mount.export_id}' from dormant host '{mount.server}'"
-                )
+            dependencies.append(
+                _Dependency(mount.server, "mount", client, mount.export_id)
+            )
 
     egress = services_model.egress
-    if egress is not None and egress.gateway in dormant:
-        active_tunnel_hosts = sorted(
-            host
-            for host in services_model.tunnel_services_by_host
-            if host not in dormant
-        )
-        if active_tunnel_hosts:
-            problems.append(
-                f"dormant host '{egress.gateway}' is the egress gateway for "
-                f"tunneled services on active hosts: "
-                f"{', '.join(active_tunnel_hosts)}"
-            )
+    if egress is not None:
+        for host in sorted(services_model.tunnel_services_by_host):
+            if host not in dormant:
+                dependencies.append(_Dependency(egress.gateway, "egress", host))
 
     # The fleet resolver (layering ADR: DNS before everything). Derivation
     # mirrors the managed-hosts builder.
@@ -311,12 +303,72 @@ def validate_dormant_dependencies(
         (host.has_deploy_user or host.is_nixos) and not host.is_dormant
         for host in dns_model.hosts
     )
-    for name in coredns_hosts:
-        if name in dormant and active_managed:
-            problems.append(
-                f"dormant host '{name}' is the fleet DNS resolver; the "
-                f"active fleet cannot depend on a host declared down"
-            )
+    if active_managed:
+        for name in coredns_hosts:
+            dependencies.append(_Dependency(name, "dns", None))
+
+    return tuple(dependencies)
+
+
+def derive_critical_hosts(
+    dns_model: DnsModel,
+    storage_model: StorageModel,
+    services_model: ServicesModel,
+) -> frozenset[str]:
+    """Hosts another active host depends on (T-129)."""
+    return frozenset(
+        dependency.provider
+        for dependency in _active_dependencies(
+            dns_model, storage_model, services_model
+        )
+        if dependency.dependent != dependency.provider
+    )
+
+
+def validate_dormant_dependencies(
+    dns_model: DnsModel,
+    storage_model: StorageModel,
+    services_model: ServicesModel,
+) -> None:
+    """Reject a dormant host that active hosts still depend on (T-091).
+
+    Dormancy skips deploy dispatch, so an active dependent would be deployed
+    against infrastructure declared down. All-dormant dependents are fine:
+    parking a server with all its clients is a consistent declaration.
+    """
+    dormant = {host.name for host in dns_model.hosts if host.is_dormant}
+    if not dormant:
+        return
+
+    owed = [
+        dependency
+        for dependency in _active_dependencies(
+            dns_model, storage_model, services_model
+        )
+        if dependency.provider in dormant
+    ]
+    problems = [
+        f"active host '{dependency.dependent}' mounts export "
+        f"'{dependency.export_id}' from dormant host '{dependency.provider}'"
+        for dependency in owed
+        if dependency.kind == "mount"
+    ]
+    tunnel_hosts = [
+        dependency.dependent for dependency in owed if dependency.kind == "egress"
+    ]
+    if tunnel_hosts:
+        gateway = next(d.provider for d in owed if d.kind == "egress")
+        problems.append(
+            f"dormant host '{gateway}' is the egress gateway for "
+            f"tunneled services on active hosts: "
+            f"{', '.join(tunnel_hosts)}"
+        )
+    problems.extend(
+        f"dormant host '{dependency.provider}' is the fleet DNS resolver; the "
+        f"active fleet cannot depend on a host declared down"
+        for dependency in owed
+        if dependency.kind == "dns"
+    )
 
     if problems:
         formatted = "; ".join(problems)
@@ -362,6 +414,7 @@ def normalize_nixos(
     T-087."""
     mounts_by_host = dict(storage_model.mounts_by_host)
     nixos_names = {host.name for host in dns_model.hosts if host.is_nixos}
+    critical_hosts = derive_critical_hosts(dns_model, storage_model, services_model)
 
     # Tunnel-routing client (T-087/D6): a NixOS host running `egress: tunnel`
     # services gets nft marking + fail-closed policy routing, derived from the
@@ -738,6 +791,11 @@ def normalize_nixos(
             ),
             deploy_target=_nixos_deploy_target(host),
             dormant=host.is_dormant,
+            critical=(
+                host.critical
+                if host.critical is not None
+                else host.name in critical_hosts or host.name in controller_by_host
+            ),
             controller=controller_by_host.get(host.name),
         )
         for host in dns_model.hosts_by_platform("nixos")

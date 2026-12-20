@@ -552,7 +552,8 @@ def nixos_deploy_plan(
 ) -> None:
     """Emit the per-host NixOS deploy plan consumed by `medusactl deploy`.
 
-    One tab-separated ``<host>\\t<user@endpoint>`` line per NixOS host that has a
+    One tab-separated ``<host>\\t<user@endpoint>\\t<critical|optional>`` line per
+    NixOS host that has a
     managed SSH endpoint; the flake attribute is the host name (so the apply is
     ``nixos-rebuild switch --flake <generated>/nixos#<host> --target-host
     <user@endpoint>``). The controller host emits ``<host>\\tlocal`` FIRST --
@@ -571,19 +572,27 @@ def nixos_deploy_plan(
     hosts = sorted(
         loaded.nixos_model.hosts, key=lambda host: host.controller is None
     )
-    plan: list[dict[str, str]] = []
+    plan: list[dict[str, str | bool]] = []
     skipped: list[dict[str, str]] = []
     for host in hosts:
         if host.dormant:
             skipped.append({"name": host.name, "reason": "dormant"})
             continue
         if host.controller is not None:
-            plan.append({"name": host.name, "target": "local"})
+            plan.append(
+                {"name": host.name, "target": "local", "critical": host.critical}
+            )
             continue
         if host.deploy_target is None:
             skipped.append({"name": host.name, "reason": "no-deploy-user"})
             continue
-        plan.append({"name": host.name, "target": host.deploy_target})
+        plan.append(
+            {
+                "name": host.name,
+                "target": host.deploy_target,
+                "critical": host.critical,
+            }
+        )
 
     if json_output:
         _emit_json({"hosts": plan, "skipped": skipped})
@@ -596,7 +605,8 @@ def nixos_deploy_plan(
         )
         typer.echo(f"nixos host '{entry['name']}' {reason}", err=True)
     for entry in plan:
-        typer.echo(f"{entry['name']}\t{entry['target']}")
+        reachability = "critical" if entry["critical"] else "optional"
+        typer.echo(f"{entry['name']}\t{entry['target']}\t{reachability}")
 
 
 @app.command("nixos-flake", rich_help_panel=_PIPELINE_PANEL)

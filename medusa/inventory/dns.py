@@ -249,10 +249,12 @@ class HostInventory(BaseModel):
     platform: Literal["nixos"] | None = None
     # Host lifecycle state (T-091). "dormant" declares expected downtime: DNS
     # records and artifacts still render, but deploy dispatch skips the host
-    # and the deploy stays green. Downtime is DECLARED here, never detected at
-    # deploy time -- an unreachable *active* host stays a loud failure. Only
-    # meaningful on a deployable host; a DNS-only host is already inert.
+    # and the deploy stays green. Only meaningful on a deployable host; a
+    # DNS-only host is already inert.
     state: Literal["active", "dormant"] = "active"
+    # Deploy reachability override (T-129). None = derived in normalization
+    # from what active hosts depend on.
+    critical: bool | None = None
     # Guest type for a nixos host (T-078). "vm" gets the QEMU guest agent;
     # "lxc" gets no agent and cannot use disko (a container has no block
     # device); "physical" gets no agent but can use disko. nixos-only.
@@ -419,6 +421,27 @@ class HostInventory(BaseModel):
             raise ValueError(
                 f"host {self.name}: nixos_disko cannot apply to an lxc guest -- "
                 f"a container has no block device to partition"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_critical(self) -> Self:
+        if self.critical is None:
+            return self
+        if self.platform is None:
+            raise ValueError(
+                f"host {self.name}: critical has no effect on an unmanaged "
+                f"host (no platform); drop the critical field"
+            )
+        if self.critical and self.state == "dormant":
+            raise ValueError(
+                f"host {self.name}: a dormant host cannot be critical -- "
+                f"deploys skip it by declaration"
+            )
+        if not self.critical and self.controller:
+            raise ValueError(
+                f"host {self.name}: the controller is always critical -- "
+                f"the seat runs the deploys"
             )
         return self
 

@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.47.2"
+VERSION="0.48.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -184,7 +184,7 @@ ssh_target() {
 # --json`), parsed workstation-side with jq. The contract version is probed
 # once per run; a mismatch names the stale side instead of inferring payload
 # shapes from the binary in front of us (T-095).
-MEDUSACTL_CONTRACT=2
+MEDUSACTL_CONTRACT=3
 _contract_probed=""
 
 require_jq() {
@@ -428,6 +428,14 @@ warn_dormant_targets() {
     [[ -z "$dormant" ]] || warn "dormant targets not deployed: $dormant"
 }
 
+# Anchors on the remote loop's 'RESULT <host> skipped' lines (T-129).
+warn_skipped_targets() {
+    local log=$1 skipped
+    [[ -s "$log" ]] || return 0
+    skipped=$(awk '$1 == "RESULT" && $3 == "skipped" { print $2 }' "$log" | paste -sd, - | sed 's/,/, /g')
+    [[ -z "$skipped" ]] || warn "unreachable targets skipped, not deployed: $skipped"
+}
+
 # Summarize a nixos-apply failure log: host / error / per-host recap / hint,
 # the same block shape as summarize_failure_log. Only named error lines are
 # surfaced — never a raw tail, except the no-structured-failure fallback.
@@ -477,6 +485,8 @@ summarize_nixos_failure_log() {
     fi
 
     case "${reason:-}$msg" in
+        *"critical host unreachable"*)
+            hint="A critical host must be reachable before anything is deployed. Power it on, or set 'critical: false' on it in dns.yaml if the fleet may deploy without it." ;;
         *"nixos-rebuild not found"*)
             hint="The controller has no Nix. Was the seat's controller module deployed?" ;;
         *"does not provide attribute"*|*"attribute"*"missing"*)
@@ -495,7 +505,7 @@ summarize_nixos_failure_log() {
             hint="" ;;
     esac
 
-    recap=$(awk '$1 == "RESULT" { printf "    %s %s\n", ($3 == "ok" ? "✓" : "✗"), $2 }' "$log")
+    recap=$(awk '$1 == "RESULT" { printf "    %s %s%s\n", ($3 == "ok" ? "✓" : ($3 == "skipped" ? "-" : "✗")), $2, ($3 == "skipped" ? " (unreachable, skipped)" : "") }' "$log")
 
     printf "\n" >&2
     printf "  %shost:%s  %s\n" "$color_blue" "$color_reset" "${failhost:-?}" >&2
@@ -1001,6 +1011,11 @@ nixos-rebuild. A controller seat leads the plan with its own local switch
                      (host, comma list, or glob). The render always runs
                      unrestricted so a targeted host stays resolvable.
 
+An unreachable host is skipped with a warning and the deploy still succeeds.
+A critical host (another host depends on it, or dns.yaml sets 'critical:
+true') must be reachable: otherwise the deploy fails before anything is
+switched. An unreachable host named by --limit also fails.
+
 Examples:
   medusactl deploy --limit host01
   medusactl deploy --check --limit host01,host02
@@ -1453,6 +1468,10 @@ if [[ -z "${plan//[[:space:]]/}" ]]; then
     echo "no NixOS hosts in fleet; nixos-rebuild $ACTION skipped"
     exit 0
 fi
+if grep -qvE $'\t(critical|optional)$' <<< "$plan"; then
+    echo "error: the controller's medusa predates deploy reachability (T-129); run 'medusactl update'" >&2
+    exit 70
+fi
 if [[ -n "${LIMIT:-}" ]]; then
     # Restrict the reconcile to NixOS hosts named by the deploy --limit pattern.
     # Split on ',' and ':' into match tokens; keep a plan host if it matches a
@@ -1460,13 +1479,13 @@ if [[ -n "${LIMIT:-}" ]]; then
     # name or glob.
     IFS=',:' read -r -a _toks <<< "$LIMIT"
     filtered=""
-    while IFS=$'\t' read -r host target; do
+    while IFS=$'\t' read -r host target reach; do
         [[ -n "$host" ]] || continue
         for t in "${_toks[@]}"; do
             [[ -n "$t" && "$t" != '!'* && "$t" != '&'* ]] || continue
             # shellcheck disable=SC2053  # intentional glob match
             if [[ "$host" == $t ]]; then
-                filtered+="${host}"$'\t'"${target}"$'\n'
+                filtered+="${host}"$'\t'"${target}"$'\t'"${reach}"$'\n'
                 break
             fi
         done
@@ -1485,8 +1504,39 @@ fi
 # must already satisfy the flake.
 lock_flags=(--no-write-lock-file)
 [[ ! -f "$MEDUSA_GENERATED_DIR/nixos/flake.lock" ]] || lock_flags=(--no-update-lock-file)
+# Sets $actual (the target's kernel hostname, empty when unread), $probe
+# (ok | unreachable | error) and $probe_err. Only a refused or timed-out
+# connection is "unreachable"; an auth or host-key failure is an error.
+probe_host() {
+    local out err ssh_rc=0
+    err=$(mktemp)
+    # -n: the probe must not swallow the plan lines the caller is reading.
+    out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "$1" cat /proc/sys/kernel/hostname 2>"$err") || ssh_rc=$?
+    actual=$(tr -d '[:space:]' <<< "$out")
+    probe_err=$(head -1 "$err" | tr -d '\r')
+    probe=ok
+    if [[ "$ssh_rc" -ne 0 || -z "$actual" ]]; then
+        probe=error
+        if [[ "$ssh_rc" -eq 255 ]] && grep -qE 'timed out|No route to host|Connection refused|Network is unreachable' "$err"; then
+            probe=unreachable
+        fi
+    fi
+    rm -f "$err"
+}
+# Critical hosts are proven reachable before any host is switched (T-129).
+critical_down=0
+while IFS=$'\t' read -r host target reach; do
+    [[ -n "$host" && "$target" != "local" && "$reach" == "critical" ]] || continue
+    probe_host "$target"
+    if [[ "$probe" == "unreachable" ]]; then
+        echo "  ✗ $host: critical host unreachable at $target; nothing was deployed" >&2
+        echo "RESULT $host failed"
+        critical_down=1
+    fi
+done <<< "$plan"
+[[ "$critical_down" -eq 0 ]] || exit 1
 rc=0
-while IFS=$'\t' read -r host target; do
+while IFS=$'\t' read -r host target reach; do
     [[ -n "$host" ]] || continue
     echo "==> nixos-rebuild $ACTION: $host ($target)"
     if [[ "$target" == "local" ]]; then
@@ -1514,12 +1564,16 @@ while IFS=$'\t' read -r host target; do
     fi
     # The machine at the target must BE the host the flake attribute names;
     # 'nixos' is allowed as the nixos-anywhere installer default on a first
-    # deploy (T-098). -n: same stdin rule as the nixos-rebuild call below.
-    actual=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 \
-        -o StrictHostKeyChecking=accept-new "$target" \
-        cat /proc/sys/kernel/hostname 2>/dev/null | tr -d '[:space:]') || true
-    if [[ -z "$actual" ]]; then
-        echo "  ✗ $host: hostname preflight could not read /proc/sys/kernel/hostname on $target" >&2
+    # deploy (T-098).
+    probe_host "$target"
+    # A host named by --limit is never forgiven (T-129).
+    if [[ "$probe" == "unreachable" && "$reach" != "critical" && -z "${LIMIT:-}" ]]; then
+        echo "  - $host: unreachable at $target; skipped (not critical)"
+        echo "RESULT $host skipped"
+        continue
+    fi
+    if [[ "$probe" != "ok" ]]; then
+        echo "  ✗ $host: hostname preflight could not read /proc/sys/kernel/hostname on $target${probe_err:+ ($probe_err)}" >&2
         echo "RESULT $host failed"
         rc=1
         continue
@@ -1607,17 +1661,23 @@ REMOTE
     fi
     sanitize_log "$log"
     [[ -n "$limit" ]] || warn_dormant_targets "$log"
+    warn_skipped_targets "$log"
     if [[ "$rc" -eq 0 ]]; then
         if [[ "$action" == "switch" ]]; then
-            local ok_count skip_line
+            local ok_count skip_count skip_line
             ok_count=$(awk '$1 == "RESULT" && $3 == "ok" { n++ } END { print n + 0 }' "$log")
-            if [[ "$ok_count" -eq 0 ]]; then
+            skip_count=$(awk '$1 == "RESULT" && $3 == "skipped" { n++ } END { print n + 0 }' "$log")
+            if [[ "$ok_count" -eq 0 && "$skip_count" -eq 0 ]]; then
                 skip_line=$(grep -E 'skipped$' "$log" | head -1 || true)
                 printf "%s✓%s nixos-apply%s\n" "$color_green" "$color_reset" \
                     "${skip_line:+ (${skip_line})}"
-            else
+            elif [[ "$skip_count" -eq 0 ]]; then
                 printf "%s✓%s nixos-apply (%s switched)\n" \
                     "$color_green" "$color_reset" "$ok_count"
+            else
+                printf "%s✓%s nixos-apply (%s switched, %s%s unreachable and skipped%s)\n" \
+                    "$color_green" "$color_reset" "$ok_count" \
+                    "$color_yellow" "$skip_count" "$color_reset"
             fi
         else
             printf "%s✓%s nixos-apply\n" "$color_green" "$color_reset"
@@ -2778,6 +2838,9 @@ case "${1:-}" in
         # Internal: render the failure summary for a given Ansible log. Used by
         # the deploy-error formatter tests (T-050); not a public command.
         summarize_failure_log "${2:-}"
+        ;;
+    __warn-skipped-targets)
+        warn_skipped_targets "${2:-}"
         ;;
     __summarize-nixos-failure)
         # Internal: same, for a nixos-apply log (T-088).
