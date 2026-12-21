@@ -67,6 +67,7 @@ def normalize_compose_services(
                 managed_secrets=managed_file_secret_names(service),
                 user=service.compose.user,
                 shm_size=service.compose.shm_size,
+                mem_limit=service.compose.mem_limit,
                 hostname=service.compose.hostname,
                 data_owner=service.compose.data_owner,
                 egress=effective_egress,

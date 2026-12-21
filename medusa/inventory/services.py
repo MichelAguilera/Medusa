@@ -264,6 +264,7 @@ class ComposeInventory(BaseModel):
     secrets: list[str] = Field(default_factory=list)
     user: str | None = None
     shm_size: str | None = None
+    mem_limit: str | None = None
     hostname: str | None = None
     # Owner (UID[:GID]) for this service's relative bind-mount data
     # directories. Medusa creates + chowns them before `compose up` so a
@@ -302,6 +303,7 @@ class ComposeInventory(BaseModel):
         "restart",
         "user",
         "shm_size",
+        "mem_limit",
         "hostname",
     )
     @classmethod

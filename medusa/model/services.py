@@ -78,6 +78,7 @@ class ComposeService(BaseModel):
     managed_secrets: tuple[str, ...]
     user: str | None
     shm_size: str | None
+    mem_limit: str | None = None
     hostname: str | None
     data_owner: str | None
     egress: Literal["direct", "tunnel"]

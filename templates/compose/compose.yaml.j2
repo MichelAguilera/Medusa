@@ -55,6 +55,9 @@ services:
     devices:
       - nvidia.com/gpu=all
 {% endif %}
+{% if service.mem_limit %}
+    mem_limit: {{ service.mem_limit | tojson }}
+{% endif %}
 {% if service.shm_size %}
     shm_size: {{ service.shm_size | tojson }}
 {% endif %}
