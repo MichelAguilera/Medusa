@@ -1343,6 +1343,7 @@ def normalize_services(
 ) -> ServicesModel:
     services = [_apply_acme(service) for service in _effective_services(inventory)]
     services = _apply_auth_settings(services, auth_inventory)
+    services = _apply_basic_auth_settings(services)
     known_hosts = {host.name for host in dns_model.hosts}
 
     unknown_hosts = sorted(
@@ -1685,6 +1686,53 @@ def _zone_slug(zone_name: str) -> str:
     return zone_name.replace(".", "-")
 
 
+def _route_name(service, index: int, route) -> str:
+    if index == 0:
+        return route.name or service.name
+    if route.name is None:
+        raise ValueError(
+            f"service {service.id}: routes after the first must define name"
+        )
+    return f"{service.name}-{route.name}"
+
+
+def _basic_auth_middleware(route_name: str) -> str:
+    return f"{route_name}-basic-auth"
+
+
+def _basic_auth_setting_name(route_name: str) -> str:
+    return "BASIC_AUTH_" + route_name.upper().replace("-", "_")
+
+
+def _apply_basic_auth_settings(services):
+    """Deliver each ``basic_auth`` route's users file to its host's proxy
+    as a file setting, so the secret's recipient is the proxy host."""
+    proxies = {service.host: service for service in services if service.proxy}
+    added: dict[str, dict] = {}
+    for service in services:
+        for index, route in enumerate(_service_routes(service)):
+            if not route.basic_auth:
+                continue
+            proxy = proxies.get(service.host)
+            if proxy is None or proxy.proxy != "traefik":
+                raise ValueError(
+                    f"service {service.id}: basic_auth needs a traefik proxy on "
+                    f"host {service.host}"
+                )
+            name = _basic_auth_setting_name(_route_name(service, index, route))
+            added.setdefault(proxy.id, {})[name] = ServiceSettingInventory(
+                secret=route.basic_auth, delivery="file"
+            )
+    return [
+        service.model_copy(
+            update={"settings": {**service.settings, **added[service.id]}}
+        )
+        if service.id in added
+        else service
+        for service in services
+    ]
+
+
 def _normalize_traefik_routes(service, dns_model: DnsModel) -> list[TraefikRoute]:
     zones = {zone.name: zone for zone in dns_model.zones}
     host_zones = {host.name: set(host.zones) for host in dns_model.hosts}
@@ -1696,22 +1744,20 @@ def _normalize_traefik_routes(service, dns_model: DnsModel) -> list[TraefikRoute
             )
         if route.port is None:
             raise ValueError(f"route service {service.id} must define port")
-        if index == 0:
-            name = route.name or service.name
-        elif route.name is None:
-            raise ValueError(
-                f"service {service.id}: routes after the first must define name"
-            )
-        else:
-            name = f"{service.name}-{route.name}"
+        name = _route_name(service, index, route)
         target_url = f"http://{service.name}:{route.port}"
         middlewares = tuple(route.middlewares or [])
+        basic_auth_file = None
+        if route.basic_auth:
+            middlewares = (_basic_auth_middleware(name), *middlewares)
+            basic_auth_file = _secret_container_path(_basic_auth_setting_name(name))
         canonical, acme = canonical_route_host(route.host, zones)
-        if route.auth and (not acme or route.acme is False):
-            raise ValueError(
-                f"service {service.id}: route {route.host} sets auth but is not "
-                f"served over https from a tls: acme zone"
-            )
+        for kind in ("auth", "basic_auth"):
+            if getattr(route, kind) and (not acme or route.acme is False):
+                raise ValueError(
+                    f"service {service.id}: route {route.host} sets {kind} but is "
+                    f"not served over https from a tls: acme zone"
+                )
         if not acme or route.acme is False:
             routes.append(
                 TraefikRoute(
@@ -1747,6 +1793,7 @@ def _normalize_traefik_routes(service, dns_model: DnsModel) -> list[TraefikRoute
                 cert_sans=(parent,),
                 auth_policy=_route_auth_policy(route),
                 auth_bypass=tuple(route.auth_bypass or ()),
+                basic_auth_file=basic_auth_file,
             )
         )
         routes.append(

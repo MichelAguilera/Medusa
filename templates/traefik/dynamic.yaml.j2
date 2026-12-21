@@ -35,7 +35,8 @@ http:
     {}
 {% endif %}
 {% set redirects = traefik.routes | selectattr("redirect_host") | list %}
-{% if redirects or traefik.auth %}
+{% set basic_auths = traefik.routes | selectattr("basic_auth_file") | list %}
+{% if redirects or basic_auths or traefik.auth %}
   middlewares:
 {% if traefik.auth %}
     medusa-auth:
@@ -54,6 +55,12 @@ http:
         regex: "^https?://[^/]+/(.*)"
         replacement: {{ ("https://" ~ route.redirect_host ~ "/${1}") | tojson }}
         permanent: true
+{% endfor %}
+{% for route in basic_auths %}
+    {{ route.middlewares[0] }}:
+      basicAuth:
+        usersFile: {{ route.basic_auth_file | tojson }}
+        removeHeader: true
 {% endfor %}
 {% endif %}
   services:

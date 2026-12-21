@@ -17,6 +17,20 @@ from medusa.inventory.auth import AuthSecretsInventory
 PROGRAM_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
+def normalize_secret_source(value: str | None) -> str | None:
+    if value is None:
+        return None
+
+    normalized = value.strip().removesuffix(".sops.yaml")
+    if not normalized:
+        raise ValueError("secret source cannot be empty")
+
+    path = PurePosixPath(normalized)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("secret source must be a relative path under secrets")
+    return normalized
+
+
 class RouteInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -29,6 +43,7 @@ class RouteInventory(BaseModel):
     acme: bool | None = None
     auth: bool | Literal["one_factor", "two_factor"] | None = None
     auth_bypass: list[str] | None = None
+    basic_auth: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -36,6 +51,17 @@ class RouteInventory(BaseModel):
         if isinstance(data, str):
             return {"host": data}
         return data
+
+    @field_validator("basic_auth")
+    @classmethod
+    def normalize_basic_auth(cls, value: str | None) -> str | None:
+        return normalize_secret_source(value)
+
+    @model_validator(mode="after")
+    def validate_one_auth_kind(self) -> Self:
+        if self.basic_auth and self.auth:
+            raise ValueError("a route sets auth or basic_auth, not both")
+        return self
 
     @field_validator("auth_bypass")
     @classmethod
@@ -332,17 +358,7 @@ class ServiceSettingInventory(BaseModel):
     @field_validator("secret")
     @classmethod
     def normalize_secret_source(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-
-        normalized = value.strip().removesuffix(".sops.yaml")
-        if not normalized:
-            raise ValueError("secret source cannot be empty")
-
-        path = PurePosixPath(normalized)
-        if path.is_absolute() or ".." in path.parts:
-            raise ValueError("secret source must be a relative path under secrets")
-        return normalized
+        return normalize_secret_source(value)
 
     @model_validator(mode="after")
     def validate_single_source(self) -> Self:

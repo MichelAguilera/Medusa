@@ -38,6 +38,8 @@ class TraefikRoute(BaseModel):
     redirect_host: str | None = None
     auth_policy: str | None = None
     auth_bypass: tuple[str, ...] = ()
+    # The proxy's in-container path to the route's htpasswd users file.
+    basic_auth_file: str | None = None
 
 class ComposeServiceFile(BaseModel):
     model_config = ConfigDict(frozen=True)
