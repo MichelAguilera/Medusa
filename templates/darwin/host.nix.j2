@@ -228,6 +228,8 @@ in
     ];
     UserName = "{{ host.deploy_user }}";
     EnvironmentVariables.HOME = "{{ host.home }}";
+    # Model servers write relative paths (mlx-audio's logs/); launchd's default cwd is read-only /.
+    WorkingDirectory = "{{ host.home }}/.local/share/medusa-models";
     RunAtLoad = true;
     KeepAlive = true;
     StandardOutPath = "{{ host.home }}/Library/Logs/medusa-models.log";
@@ -350,8 +352,8 @@ in
         *) rm -rf "$env_dir" ;;
       esac
     done
-    /sbin/pfctl -q -f /etc/pf.conf
-    /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models
+    /sbin/pfctl -q -f /etc/pf.conf 2>/dev/null
+    /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models 2>/dev/null
     /sbin/pfctl -q -e 2>/dev/null || true
 {% endif %}
 {% if host.colima %}
