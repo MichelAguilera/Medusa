@@ -42,6 +42,13 @@ def render_darwin(
                 files[stack_dir / env_file.path] = _render_env_file(env_file)
         for staged in host.staged_secrets:
             files[root / "secrets-enc" / staged.staged] = staged.ciphertext
+        if host.models is not None:
+            models_dir = root / "models" / host.name
+            files[models_dir / "llama-swap.yaml"] = render_template(
+                templates_dir, "darwin/llama-swap.yaml.j2", {"models": host.models}
+            )
+            for env in host.models.environments:
+                files[models_dir / f"{env.name}.txt"] = env.requirements
     return files
 
 

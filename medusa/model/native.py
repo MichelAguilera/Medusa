@@ -73,6 +73,39 @@ class NativeApps(BaseModel):
     apps: tuple[NativeApp, ...]
 
 
+class NativeModelEnvironment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    python: str
+    requirements: str
+
+
+class NativeModelServer(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    environment: str
+    command: tuple[str, ...]
+    upstream_model: str | None
+    params: tuple[tuple[str, str | int | float | bool], ...]
+    check_endpoint: str
+    ttl: int
+    yield_colima: bool
+
+
+class NativeModels(BaseModel):
+    """llama-swap and its model servers on one darwin host (T-133)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    host: str
+    port: int
+    allow_ips: tuple[str, ...]
+    environments: tuple[NativeModelEnvironment, ...]
+    servers: tuple[NativeModelServer, ...]
+
+
 class NativeModel(BaseModel):
     """Host-native daemons with users (T-076). Empty when no native service is
     declared. A native service on an unmanaged host is rejected in
@@ -83,3 +116,4 @@ class NativeModel(BaseModel):
     sftp: tuple[NativeSftpService, ...]
     casks: tuple[NativeCasks, ...] = ()
     apps: tuple[NativeApps, ...] = ()
+    models: tuple[NativeModels, ...] = ()

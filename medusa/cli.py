@@ -243,6 +243,7 @@ def _load_all(
             paths,
             placeholder_missing=not require_secret_sources,
         ),
+        model_requirements=_load_darwin_model_requirements(paths),
     )
     if use_flake_lock:
         on_diagnostics(flake_lock_diagnostics(nixos_model))
@@ -285,6 +286,16 @@ def _load_flake_lock(paths: ProjectPaths) -> str | None:
 def _load_darwin_flake_lock(paths: ProjectPaths) -> str | None:
     path = paths.inventory_dir / "darwin" / "flake.lock"
     return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def _load_darwin_model_requirements(paths: ProjectPaths) -> dict[str, str]:
+    directory = paths.inventory_dir / "darwin" / "models"
+    if not directory.is_dir():
+        return {}
+    return {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(directory.glob("*.txt"))
+    }
 
 
 def _load_darwin_extra_sources(

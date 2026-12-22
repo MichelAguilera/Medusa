@@ -262,8 +262,121 @@ class AppsServiceInventory(BaseModel):
         return value
 
 
+_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def _check_name(value: str, what: str) -> str:
+    if not _NAME.fullmatch(value):
+        raise ValueError(f"{what} '{value}' must be lowercase letters, digits, . _ -")
+    return value
+
+
+class ModelEnvironmentInventory(BaseModel):
+    """A Python environment pinned by a hash-locked requirements file under
+    inventory/darwin/models/ (``uv pip compile --generate-hashes``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    python: Literal["3.12", "3.13"] = "3.12"
+    requirements: str
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        return _check_name(value, "environment")
+
+    @field_validator("requirements")
+    @classmethod
+    def _requirements(cls, value: str) -> str:
+        if "/" in value or not value.endswith(".txt"):
+            raise ValueError(
+                f"requirements '{value}' must be a .txt file name in "
+                f"inventory/darwin/models/"
+            )
+        return value
+
+
+class ModelInventory(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    name: str
+    environment: str
+    # argv; the first item is an executable in the environment's bin/.
+    # llama-swap substitutes ${PORT}.
+    command: list[str]
+    upstream_model: str | None = None
+    params: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    check_endpoint: str = "/health"
+    ttl: int = Field(default=300, ge=0)
+    yield_colima: bool = Field(default=False, alias="yield")
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        return _check_name(value, "model")
+
+    @field_validator("command")
+    @classmethod
+    def _command(cls, value: list[str]) -> list[str]:
+        if not value or "/" in value[0]:
+            raise ValueError(
+                "model command must start with an executable name from the "
+                "environment's bin/"
+            )
+        return value
+
+
+class ModelsServiceInventory(BaseModel):
+    """On-demand model servers behind llama-swap on a darwin host (T-133),
+    reachable on ``port`` from ``allow`` hosts only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["models"]
+    host: str
+    port: int = Field(ge=1024, le=65535)
+    allow: list[str]
+    environments: list[ModelEnvironmentInventory]
+    models: list[ModelInventory]
+
+    @field_validator("host")
+    @classmethod
+    def _normalize_host(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("native service host cannot be empty")
+        return normalized
+
+    @field_validator("allow")
+    @classmethod
+    def _allow(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("models must allow at least one caller host")
+        return [host.strip().lower() for host in value]
+
+    @model_validator(mode="after")
+    def _references(self) -> Self:
+        envs = [env.name for env in self.environments]
+        if len(set(envs)) != len(envs):
+            raise ValueError("model environment names must be unique")
+        names = [model.name for model in self.models]
+        if not names or len(set(names)) != len(names):
+            raise ValueError("models need at least one model, with unique names")
+        for model in self.models:
+            if model.environment not in envs:
+                raise ValueError(
+                    f"model '{model.name}' uses unknown environment "
+                    f"'{model.environment}'"
+                )
+        return self
+
+
 NativeServiceInventory = Annotated[
-    SftpServiceInventory | CasksServiceInventory | AppsServiceInventory,
+    SftpServiceInventory
+    | CasksServiceInventory
+    | AppsServiceInventory
+    | ModelsServiceInventory,
     Field(discriminator="type"),
 ]
 
@@ -297,6 +410,12 @@ class NativeServicesInventory(BaseModel):
     @property
     def apps_services(self) -> list[AppsServiceInventory]:
         return [s for s in self.native_services if isinstance(s, AppsServiceInventory)]
+
+    @property
+    def models_services(self) -> list[ModelsServiceInventory]:
+        return [
+            s for s in self.native_services if isinstance(s, ModelsServiceInventory)
+        ]
 
 
 def parse_native_inventory(data: dict | None) -> NativeServicesInventory:

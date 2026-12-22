@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import shlex
 from typing import Literal, NamedTuple
 
 from medusa.inventory.auth import AuthInventory, AuthSecretsInventory
@@ -33,6 +34,9 @@ from medusa.model.darwin import (
     DarwinColima,
     DarwinHost,
     DarwinModel,
+    DarwinModelEnvironment,
+    DarwinModels,
+    DarwinModelServer,
     DarwinNetwork,
 )
 from medusa.model.dns import DnsModel, DnsZone, HostNetwork, HostRecord
@@ -49,6 +53,9 @@ from medusa.model.native import (
     NativeApp,
     NativeApps,
     NativeCasks,
+    NativeModelEnvironment,
+    NativeModels,
+    NativeModelServer,
     NativeModel,
     NativeSftpService,
     NativeSftpShare,
@@ -417,6 +424,7 @@ DEFAULT_NIXOS_STATE_VERSION = "25.05"
 DARWIN_NIXPKGS_REF = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin"
 NIX_DARWIN_REF = "github:nix-darwin/nix-darwin/nix-darwin-26.05"
 NIX_HOMEBREW_REF = "github:zhaofengli/nix-homebrew"
+COLIMA_YIELD_PATH = "/etc/medusa/colima-yield"
 DEFAULT_DARWIN_STATE_VERSION = 7
 SFTP_CHROOT_ROOT = "/srv/sftp"
 # Subdir inside each member's chroot where shared spaces mount (T-084):
@@ -949,6 +957,61 @@ def _with_config_label(stack, service_name: str, label: str):
     return stack.model_copy(update={"compose_file": compose_file})
 
 
+def _darwin_models(
+    host_name: str,
+    home: str,
+    native: NativeModels | None,
+    requirements: dict[str, str],
+) -> DarwinModels | None:
+    if native is None:
+        return None
+    envs: dict[str, DarwinModelEnvironment] = {}
+    for env in native.environments:
+        text = requirements.get(env.requirements)
+        if text is None:
+            raise ValueError(
+                f"models on '{host_name}': environment '{env.name}' needs "
+                f"inventory/darwin/models/{env.requirements}"
+            )
+        if "--hash=sha256:" not in text:
+            raise ValueError(
+                f"inventory/darwin/models/{env.requirements} is not hash-pinned; "
+                f"generate it with 'uv pip compile --generate-hashes "
+                f"--python-platform aarch64-apple-darwin'"
+            )
+        digest = hashlib.sha256(f"{env.python}\0{text}".encode()).hexdigest()[:12]
+        envs[env.name] = DarwinModelEnvironment(
+            name=env.name,
+            python_package="python" + env.python.replace(".", ""),
+            requirements=text,
+            path=f"{home}/.local/share/medusa-models/{env.name}-{digest}",
+        )
+    servers = tuple(
+        DarwinModelServer(
+            name=server.name,
+            cmd=shlex.join(
+                (
+                    *((COLIMA_YIELD_PATH,) if server.yield_colima else ()),
+                    f"{envs[server.environment].path}/bin/{server.command[0]}",
+                    *server.command[1:],
+                )
+            ),
+            upstream_model=server.upstream_model,
+            params=server.params,
+            check_endpoint=server.check_endpoint,
+            ttl=server.ttl,
+            yield_colima=server.yield_colima,
+        )
+        for server in native.servers
+    )
+    return DarwinModels(
+        port=native.port,
+        allow_ips=native.allow_ips,
+        environments=tuple(envs.values()),
+        servers=servers,
+    )
+
+
 def _reject_darwin_only_nixos_features(
     darwin_names: set[str],
     services_model: ServicesModel,
@@ -988,12 +1051,17 @@ def normalize_darwin(
     homepage_model: HomepageModel | None = None,
     monitoring_model: MonitoringModel | None = None,
     secret_ciphertexts: dict[str, str] | None = None,
+    model_requirements: dict[str, str] | None = None,
 ) -> DarwinModel:
     """Build the per-host nix-darwin configs ``render_darwin`` formats
     (T-133). Empty when no host sets ``platform: darwin``."""
     extra_sources = extra_sources or {}
     native_casks = native_model.casks if native_model else ()
     casks_by_host = {entry.host: entry.casks for entry in native_casks}
+    models_by_host = {
+        entry.host: entry for entry in (native_model.models if native_model else ())
+    }
+    model_requirements = model_requirements or {}
     native_apps = native_model.apps if native_model else ()
     apps_by_host = {
         entry.host: tuple(DarwinApp(**app.model_dump()) for app in entry.apps)
@@ -1053,6 +1121,18 @@ def normalize_darwin(
                 gateway=host.network.gateway,
                 nameservers=host.network.nameservers,
             )
+        models = _darwin_models(
+            host.name,
+            f"/Users/{host.deploy_user}",
+            models_by_host.get(host.name),
+            model_requirements,
+        )
+        if models is not None and any(s.yield_colima for s in models.servers):
+            if colima is None:
+                raise ValueError(
+                    f"darwin host '{host.name}': a model yields Colima but the "
+                    f"host runs no stacks"
+                )
         hosts.append(
             DarwinHost(
                 name=host.name,
@@ -1071,6 +1151,7 @@ def normalize_darwin(
                 casks=casks_by_host.get(host.name, ()),
                 apps=apps_by_host.get(host.name, ()),
                 colima=colima,
+                models=models,
                 stacks=stacks,
                 staged_secrets=secrets[0],
                 secret_env_files=secrets[1],
@@ -1145,6 +1226,54 @@ def normalize_native(
                 apps=tuple(
                     NativeApp(app=app.app, url=app.url, sha256=app.sha256)
                     for app in apps_service.apps
+                ),
+            )
+        )
+
+    models: list[NativeModels] = []
+    for models_service in inventory.models_services:
+        host = hosts_by_name.get(models_service.host)
+        if host is None:
+            raise ValueError(
+                f"native service references unknown host: {models_service.host}"
+            )
+        if not host.is_darwin:
+            raise ValueError(
+                f"native service 'models' on host '{models_service.host}' "
+                f"requires platform: darwin"
+            )
+        allow_ips = []
+        for caller in models_service.allow:
+            caller_host = hosts_by_name.get(caller)
+            if caller_host is None:
+                raise ValueError(
+                    f"models on '{models_service.host}' allow unknown host "
+                    f"'{caller}'"
+                )
+            allow_ips.append(caller_host.ip)
+        models.append(
+            NativeModels(
+                host=models_service.host,
+                port=models_service.port,
+                allow_ips=tuple(allow_ips),
+                environments=tuple(
+                    NativeModelEnvironment(
+                        name=env.name, python=env.python, requirements=env.requirements
+                    )
+                    for env in models_service.environments
+                ),
+                servers=tuple(
+                    NativeModelServer(
+                        name=model.name,
+                        environment=model.environment,
+                        command=tuple(model.command),
+                        upstream_model=model.upstream_model,
+                        params=tuple(sorted(model.params.items())),
+                        check_endpoint=model.check_endpoint,
+                        ttl=model.ttl,
+                        yield_colima=model.yield_colima,
+                    )
+                    for model in models_service.models
                 ),
             )
         )
@@ -1269,7 +1398,12 @@ def normalize_native(
                 host=service.host, users=tuple(users), shares=tuple(shares)
             )
         )
-    return NativeModel(sftp=tuple(services), casks=tuple(casks), apps=tuple(apps))
+    return NativeModel(
+        sftp=tuple(services),
+        casks=tuple(casks),
+        apps=tuple(apps),
+        models=tuple(models),
+    )
 
 
 def _nixos_deploy_target(host: HostRecord) -> str | None:

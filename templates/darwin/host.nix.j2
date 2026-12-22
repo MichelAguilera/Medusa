@@ -47,6 +47,19 @@ let
     exec ${pkgs.colima}/bin/colima start --foreground --save-config=false
   '';
 
+{% if host.models and host.models.servers | selectattr("yield_colima") | list %}
+  colimaYield = pkgs.writeShellScript "colima-yield" ''
+    sudo -n /bin/launchctl bootout system/org.nixos.medusa-colima 2>/dev/null || true
+    ${pkgs.colima}/bin/colima stop >/dev/null 2>&1 || true
+    "$@" &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null' TERM INT
+    wait "$child" || true
+    wait "$child" 2>/dev/null || true
+    sudo -n /bin/launchctl bootstrap system /Library/LaunchDaemons/org.nixos.medusa-colima.plist
+  '';
+
+{% endif %}
   stacksApply = pkgs.writeShellScript "medusa-stacks" ''
     set -eu
     export PATH=${pkgs.sops}/bin:${pkgs.ssh-to-age}/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -204,6 +217,43 @@ in
   };
 {% endif %}
 
+{% if host.models %}
+  launchd.daemons.medusa-models.serviceConfig = {
+    ProgramArguments = [
+      "${pkgs.llama-swap}/bin/llama-swap"
+      "--config"
+      "${../models/{{ host.name }}/llama-swap.yaml}"
+      "--listen"
+      ":{{ host.models.port }}"
+    ];
+    UserName = "{{ host.deploy_user }}";
+    EnvironmentVariables.HOME = "{{ host.home }}";
+    RunAtLoad = true;
+    KeepAlive = true;
+    StandardOutPath = "{{ host.home }}/Library/Logs/medusa-models.log";
+    StandardErrorPath = "{{ host.home }}/Library/Logs/medusa-models.log";
+  };
+
+  environment.etc."pf.anchors/medusa-models".text = ''
+    pass in quick on lo0 proto tcp to any port {{ host.models.port }}
+    pass in quick proto tcp from { {{ host.models.allow_ips | join(", ") }} } to any port {{ host.models.port }}
+    block drop in quick proto tcp to any port {{ host.models.port }}
+  '';
+
+  launchd.daemons.medusa-pf.serviceConfig = {
+    ProgramArguments = [
+      "/bin/sh"
+      "-c"
+      "/sbin/pfctl -q -f /etc/pf.conf && /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models && { /sbin/pfctl -q -e 2>/dev/null || true; }"
+    ];
+    RunAtLoad = true;
+  };
+{% if host.models.servers | selectattr("yield_colima") | list %}
+
+  environment.etc."medusa/colima-yield".source = colimaYield;
+{% endif %}
+
+{% endif %}
 {% if host.casks %}
   nix-homebrew = {
     enable = true;
@@ -278,6 +328,32 @@ in
           ;;
       esac
     done
+{% if host.models %}
+
+    models_root={{ host.home }}/.local/share/medusa-models
+    install -d -o {{ host.deploy_user }} -g staff -m 0755 "$models_root"
+{% for env in host.models.environments %}
+    if [ ! -e "{{ env.path }}/.medusa-ready" ]; then
+      echo "medusa: building model environment {{ env.name }}"
+      rm -rf "{{ env.path }}"
+      sudo -u {{ host.deploy_user }} -H ${pkgs.uv}/bin/uv venv --quiet --python ${pkgs.{{ env.python_package }}}/bin/python3 "{{ env.path }}"
+      sudo -u {{ host.deploy_user }} -H env VIRTUAL_ENV="{{ env.path }}" ${pkgs.uv}/bin/uv pip sync --quiet --require-hashes ${../models/{{ host.name }}/{{ env.name }}.txt}
+      sudo -u {{ host.deploy_user }} touch "{{ env.path }}/.medusa-ready"
+    fi
+{% endfor %}
+    for env_dir in "$models_root"/*; do
+      [ -d "$env_dir" ] || continue
+      case "$env_dir" in
+{% for env in host.models.environments %}
+        "{{ env.path }}") ;;
+{% endfor %}
+        *) rm -rf "$env_dir" ;;
+      esac
+    done
+    /sbin/pfctl -q -f /etc/pf.conf
+    /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models
+    /sbin/pfctl -q -e 2>/dev/null || true
+{% endif %}
 {% if host.colima %}
 
     ${stacksApply}

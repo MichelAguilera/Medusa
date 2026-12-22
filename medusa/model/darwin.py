@@ -38,6 +38,37 @@ class DarwinColima(BaseModel):
     insecure_registries: tuple[str, ...] = ()
 
 
+class DarwinModelEnvironment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    python_package: str
+    requirements: str
+    # Keyed by the lock's hash, so a changed lock builds a fresh environment.
+    path: str
+
+
+class DarwinModelServer(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    cmd: str
+    upstream_model: str | None = None
+    params: tuple[tuple[str, str | int | float | bool], ...] = ()
+    check_endpoint: str
+    ttl: int
+    yield_colima: bool = False
+
+
+class DarwinModels(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    port: int
+    allow_ips: tuple[str, ...]
+    environments: tuple[DarwinModelEnvironment, ...]
+    servers: tuple[DarwinModelServer, ...]
+
+
 class DarwinHost(BaseModel):
     """One nix-darwin host, fully derived for ``render_darwin`` (T-133)."""
 
@@ -59,6 +90,7 @@ class DarwinHost(BaseModel):
     # Stacks run in Colima as the deploy user, synced under its home, which
     # Colima mounts into the VM at the same path.
     colima: DarwinColima | None = None
+    models: DarwinModels | None = None
     stacks: tuple[NixosStack, ...] = ()
     staged_secrets: tuple[NixosStagedSecret, ...] = ()
     secret_env_files: tuple[NixosSecretEnvFile, ...] = ()
