@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from medusa.model.darwin import DarwinModel
+from medusa.render.compose import _render_compose_file, _render_env_file
 from medusa.render.templates import render_template
 
 
@@ -29,4 +30,38 @@ def render_darwin(
         )
         if host.extra_source is not None:
             files[root / "extra" / f"{host.name}.nix"] = host.extra_source
+        for stack in host.stacks:
+            stack_dir = root / "stacks" / host.name / stack.name
+            files[stack_dir / "docker-compose.yml"] = _render_compose_file(
+                stack.compose_file, templates_dir
+            )
+            for service in stack.compose_file.services:
+                for file in service.files:
+                    files[stack_dir / file.path] = file.content
+            for env_file in stack.env_files:
+                files[stack_dir / env_file.path] = _render_env_file(env_file)
+        for staged in host.staged_secrets:
+            files[root / "secrets-enc" / staged.staged] = staged.ciphertext
     return files
+
+
+def stage_darwin_configs(
+    files: dict[Path, str],
+    model: DarwinModel,
+    generated_dir: Path,
+) -> None:
+    """Copy each stack's rendered traefik/homepage/auth configs into its
+    staged tree, as ``stage_nixos_configs`` does for NixOS hosts."""
+    for host in model.hosts:
+        for stack in host.stacks:
+            for config in stack.config_files:
+                source = generated_dir / config.source
+                if source not in files:
+                    raise ValueError(
+                        f"staged config source '{config.source}' for host "
+                        f"'{host.name}' was not rendered"
+                    )
+                files[
+                    generated_dir / "darwin" / "stacks" / host.name / stack.name
+                    / config.dest
+                ] = files[source]

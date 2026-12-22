@@ -314,6 +314,16 @@ class VmInventory(BaseModel):
         return value
 
 
+class ColimaInventory(BaseModel):
+    """The Colima VM that runs a darwin host's stacks (T-133)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cpus: int = Field(default=4, ge=1)
+    memory_gib: int = Field(default=6, ge=1)
+    disk_gib: int = Field(default=100, ge=20)
+
+
 class HostInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -406,6 +416,7 @@ class HostInventory(BaseModel):
     controller: bool = False
     darwin_admin_keys: list[str] = Field(default_factory=list)
     darwin_state_version: int | None = None
+    darwin_colima: ColimaInventory | None = None
 
     @field_validator("name")
     @classmethod
@@ -569,6 +580,10 @@ class HostInventory(BaseModel):
                 raise ValueError(
                     f"host {self.name}: darwin_state_version requires "
                     f"platform: darwin"
+                )
+            if self.darwin_colima is not None:
+                raise ValueError(
+                    f"host {self.name}: darwin_colima requires platform: darwin"
                 )
             return self
         if self.deploy_user is None:

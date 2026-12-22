@@ -89,7 +89,7 @@ from medusa.render.auth import render_auth
 from medusa.render.caddy import render_caddy
 from medusa.render.egress import render_egress
 from medusa.render.coredns import render_coredns
-from medusa.render.darwin import render_darwin
+from medusa.render.darwin import render_darwin, stage_darwin_configs
 from medusa.render.docs import render_docs
 from medusa.render.homepage import render_homepage
 from medusa.render.libvirt import render_libvirt
@@ -234,6 +234,15 @@ def _load_all(
         _load_darwin_extra_sources(dns_model, paths),
         flake_lock=_load_darwin_flake_lock(paths) if use_flake_lock else None,
         native_model=native_model,
+        services_model=services_model,
+        homepage_model=homepage_model,
+        monitoring_model=monitoring_model,
+        secret_ciphertexts=_load_nixos_secret_ciphertexts(
+            dns_model,
+            services_model,
+            paths,
+            placeholder_missing=not require_secret_sources,
+        ),
     )
     if use_flake_lock:
         on_diagnostics(flake_lock_diagnostics(nixos_model))
@@ -323,7 +332,11 @@ def _load_nixos_secret_ciphertexts(
     normalize_nixos turns that into a clear diagnostic -- unless
     ``placeholder_missing`` stands an empty ciphertext in, for the one caller
     that must load before a secret exists (``sops-config``)."""
-    nixos_names = {host.name for host in dns_model.hosts_by_platform("nixos")}
+    nixos_names = {
+        host.name
+        for host in dns_model.hosts
+        if host.platform in ("nixos", "darwin")
+    }
     ciphertexts: dict[str, str] = {}
     for source in services_model.secret_sources:
         if source.host not in nixos_names or source.source in ciphertexts:
@@ -406,6 +419,7 @@ def _render(loaded: _Inventory) -> dict[Path, str]:
     # Copy the per-host traefik/homepage/monitoring artifacts into the NixOS
     # staging trees from the entries above (T-087 config-staging slice).
     stage_nixos_configs(files, loaded.nixos_model, generated_dir)
+    stage_darwin_configs(files, loaded.darwin_model, generated_dir)
     return files
 
 

@@ -97,6 +97,7 @@ class HostRecord(BaseModel):
     controller: bool = False
     darwin_admin_keys: tuple[str, ...] = ()
     darwin_state_version: int | None = None
+    darwin_colima: tuple[int, int, int] | None = None
 
     @property
     def has_deploy_user(self) -> bool:

@@ -28,7 +28,13 @@ from medusa.model.compose import (
     validate_service_mount_refs,
 )
 from medusa.model.coredns import CorednsModel
-from medusa.model.darwin import DarwinApp, DarwinHost, DarwinModel, DarwinNetwork
+from medusa.model.darwin import (
+    DarwinApp,
+    DarwinColima,
+    DarwinHost,
+    DarwinModel,
+    DarwinNetwork,
+)
 from medusa.model.dns import DnsModel, DnsZone, HostNetwork, HostRecord
 from medusa.model.homepage import HomepageCard, HomepageGroup, HomepageModel
 from medusa.model.libvirt import LibvirtDomain, LibvirtModel, PciDevice
@@ -160,6 +166,15 @@ def normalize_dns(inventory: DnsInventory) -> DnsModel:
             controller=host.controller,
             darwin_admin_keys=tuple(host.darwin_admin_keys),
             darwin_state_version=host.darwin_state_version,
+            darwin_colima=(
+                (
+                    host.darwin_colima.cpus,
+                    host.darwin_colima.memory_gib,
+                    host.darwin_colima.disk_gib,
+                )
+                if host.darwin_colima is not None
+                else None
+            ),
         )
         for host in inventory.hosts
     )
@@ -413,84 +428,23 @@ def _shared_mountpoint(member: str, share_name: str) -> str:
     return f"{SFTP_CHROOT_ROOT}/{member}/{SFTP_SHARED_SUBDIR}/{share_name}"
 
 
-def normalize_nixos(
-    dns_model: DnsModel,
-    storage_model: StorageModel,
+class _StackDelivery(NamedTuple):
+    stacks_by_host: dict[str, list[NixosStack]]
+    deploy_configs_by_host: dict[str, list[NixosStagedConfig]]
+    data_dirs_by_host: dict[str, list]
+    secrets_by_host: dict
+    insecure_registries_by_host: dict[str, tuple[str, ...]]
+
+
+def _stack_delivery(
+    host_names: set[str],
     services_model: ServicesModel,
-    native_model: NativeModel | None = None,
-    disko_sources: dict[str, str] | None = None,
-    secret_ciphertexts: dict[str, str] | None = None,
-    homepage_model: HomepageModel | None = None,
-    monitoring_model: MonitoringModel | None = None,
-    managed_hosts_model: ManagedHostsModel | None = None,
-    flake_lock: str | None = None,
-) -> NixosModel:
-    """Partition the fleet by platform and build the per-host NixOS modules the
-    Nix renderer formats. Crosscuts dns + storage + services + native services,
-    gathered here so the renderer stays formatting-only (renderer contract).
-    Empty when no host is on the NixOS platform. See T-073, T-074, T-076,
-    T-087."""
-    mounts_by_host = dict(storage_model.mounts_by_host)
-    nixos_names = {host.name for host in dns_model.hosts if host.is_nixos}
-    critical_hosts = derive_critical_hosts(dns_model, storage_model, services_model)
-
-    # Tunnel-routing client (T-087/D6): a NixOS host running `egress: tunnel`
-    # services gets nft marking + fail-closed policy routing, derived from the
-    # resolved EgressGateway.
-    tunnel_by_host: dict[str, NixosTunnelClient] = {}
-    for host_name in services_model.tunnel_services_by_host:
-        if host_name not in nixos_names:
-            continue
-        egress = services_model.egress
-        if egress is None:
-            # normalize_services resolves the gateway whenever a tunneled
-            # service exists; this is a consistency failure, not a user error.
-            raise ValueError(
-                f"host '{host_name}' runs tunneled services but no egress "
-                f"gateway was resolved"
-            )
-        tunnel_by_host[host_name] = NixosTunnelClient(
-            network_name=egress.network_name,
-            tunnel_subnet=egress.tunnel_subnet,
-            gateway_address=egress.gateway_address,
-            fwmark=egress.fwmark,
-            table=egress.table,
-            lan_subnets=egress.lan_subnets,
-        )
-
-    coredns_hosts = _platform_hosts(services_model, {"coredns"}) or tuple(
-        host.name for host in dns_model.hosts if host.name == "coredns"
-    )
-    # CoreDNS on NixOS (T-056): runs on the generated Corefile + lan.hosts.
-    nixos_coredns_hosts = {
-        name for name in coredns_hosts if name in nixos_names
-    }
-
-    # NFS export server on NixOS (T-096).
-    zfs_roots_by_server = dict(storage_model.zfs_roots)
-    zfs_arc_max_by_server = dict(storage_model.zfs_arc_max_mib)
-    nfs_by_host: dict[str, NixosNfsServer] = {}
-    for server, server_exports in storage_model.exports_by_server:
-        if server not in nixos_names:
-            continue
-        zfs_roots = zfs_roots_by_server.get(server, ())
-        nfs_by_host[server] = NixosNfsServer(
-            exports=server_exports,
-            zfs_pools=tuple(root.lstrip("/") for root in zfs_roots),
-            # Must be stable across rebuilds: a changed hostid forces
-            # `zpool import -f` (T-096).
-            host_id=(
-                hashlib.sha256(server.encode()).hexdigest()[:8]
-                if zfs_roots
-                else None
-            ),
-            zfs_arc_max_bytes=(
-                zfs_arc_max_by_server[server] * 1024 * 1024
-                if server in zfs_arc_max_by_server
-                else None
-            ),
-        )
-
+    homepage_model: HomepageModel | None,
+    monitoring_model: MonitoringModel | None,
+    secret_ciphertexts: dict[str, str] | None,
+) -> _StackDelivery:
+    """Stacks, staged configs, data dirs and secrets for the hosts that run
+    compose under medusa: shared by the NixOS and darwin platforms."""
     stacks_by_host: dict[str, list[NixosStack]] = {}
     # Keyed by (host, stack), NOT stack name alone: stack names repeat across
     # hosts (three fleet hosts run an `infrastructure` stack), and a name-only
@@ -503,7 +457,7 @@ def normalize_nixos(
                 (env_file.host, env_file.stack), []
             ).append(env_file)
     for compose_file in services_model.compose:
-        if compose_file.host not in nixos_names:
+        if compose_file.host not in host_names:
             continue
         if compose_file.stack is None:
             # The sync/unit naming assumes a stack dir; reject loudly rather
@@ -528,28 +482,6 @@ def normalize_nixos(
                 external_networks=_external_names(compose_file.networks),
                 external_volumes=_external_names(compose_file.volumes),
             )
-        )
-
-    # Shared WireGuard egress gateway (T-066 port). The T-080 seam already
-    # routes the gateway's WireGuard secret here, so staged_secrets need no
-    # special-casing. The dedicated-host contract is ENFORCED here: the kill-switch forward chain (policy drop)
-    # would silently break a co-located stack's forwarded traffic.
-    egress_gateway_by_host: dict[str, NixosEgressGateway] = {}
-    egress = services_model.egress
-    if egress is not None and egress.gateway in nixos_names:
-        if stacks_by_host.get(egress.gateway):
-            stack_names = ", ".join(
-                sorted(stack.name for stack in stacks_by_host[egress.gateway])
-            )
-            raise ValueError(
-                f"host '{egress.gateway}' is the WireGuard egress gateway and "
-                f"must be dedicated: its kill-switch forward chain (policy "
-                f"drop) would break the forwarded traffic of co-located "
-                f"compose stacks ({stack_names}) -- move those stacks to "
-                f"another host"
-            )
-        egress_gateway_by_host[egress.gateway] = NixosEgressGateway(
-            interface=egress.interface
         )
 
     # In-fleet insecure registries: an image registry that is itself a fleet
@@ -598,7 +530,7 @@ def normalize_nixos(
     monitoring_hosts = set(monitoring_model.hosts) if monitoring_model else set()
     stack_configs: dict[tuple[str, str], list[NixosStagedConfig]] = {}
     deploy_configs_by_host: dict[str, list[NixosStagedConfig]] = {}
-    for host_name in sorted(nixos_names):
+    for host_name in sorted(host_names):
         engine = services_model.proxies.get(host_name)
         if engine is not None and engine != "traefik":
             raise ValueError(
@@ -710,8 +642,131 @@ def normalize_nixos(
 
     secret_ciphertexts = secret_ciphertexts or {}
     secrets_by_host = _nixos_secrets_by_host(
-        services_model, nixos_names, secret_ciphertexts
+        services_model, host_names, secret_ciphertexts
     )
+    return _StackDelivery(
+        stacks_by_host,
+        deploy_configs_by_host,
+        data_dirs_by_host,
+        secrets_by_host,
+        insecure_registries_by_host,
+    )
+
+
+def normalize_nixos(
+    dns_model: DnsModel,
+    storage_model: StorageModel,
+    services_model: ServicesModel,
+    native_model: NativeModel | None = None,
+    disko_sources: dict[str, str] | None = None,
+    secret_ciphertexts: dict[str, str] | None = None,
+    homepage_model: HomepageModel | None = None,
+    monitoring_model: MonitoringModel | None = None,
+    managed_hosts_model: ManagedHostsModel | None = None,
+    flake_lock: str | None = None,
+) -> NixosModel:
+    """Partition the fleet by platform and build the per-host NixOS modules the
+    Nix renderer formats. Crosscuts dns + storage + services + native services,
+    gathered here so the renderer stays formatting-only (renderer contract).
+    Empty when no host is on the NixOS platform. See T-073, T-074, T-076,
+    T-087."""
+    mounts_by_host = dict(storage_model.mounts_by_host)
+    nixos_names = {host.name for host in dns_model.hosts if host.is_nixos}
+    critical_hosts = derive_critical_hosts(dns_model, storage_model, services_model)
+
+    # Tunnel-routing client (T-087/D6): a NixOS host running `egress: tunnel`
+    # services gets nft marking + fail-closed policy routing, derived from the
+    # resolved EgressGateway.
+    tunnel_by_host: dict[str, NixosTunnelClient] = {}
+    for host_name in services_model.tunnel_services_by_host:
+        if host_name not in nixos_names:
+            continue
+        egress = services_model.egress
+        if egress is None:
+            # normalize_services resolves the gateway whenever a tunneled
+            # service exists; this is a consistency failure, not a user error.
+            raise ValueError(
+                f"host '{host_name}' runs tunneled services but no egress "
+                f"gateway was resolved"
+            )
+        tunnel_by_host[host_name] = NixosTunnelClient(
+            network_name=egress.network_name,
+            tunnel_subnet=egress.tunnel_subnet,
+            gateway_address=egress.gateway_address,
+            fwmark=egress.fwmark,
+            table=egress.table,
+            lan_subnets=egress.lan_subnets,
+        )
+
+    coredns_hosts = _platform_hosts(services_model, {"coredns"}) or tuple(
+        host.name for host in dns_model.hosts if host.name == "coredns"
+    )
+    # CoreDNS on NixOS (T-056): runs on the generated Corefile + lan.hosts.
+    nixos_coredns_hosts = {
+        name for name in coredns_hosts if name in nixos_names
+    }
+
+    # NFS export server on NixOS (T-096).
+    zfs_roots_by_server = dict(storage_model.zfs_roots)
+    zfs_arc_max_by_server = dict(storage_model.zfs_arc_max_mib)
+    nfs_by_host: dict[str, NixosNfsServer] = {}
+    for server, server_exports in storage_model.exports_by_server:
+        if server not in nixos_names:
+            continue
+        zfs_roots = zfs_roots_by_server.get(server, ())
+        nfs_by_host[server] = NixosNfsServer(
+            exports=server_exports,
+            zfs_pools=tuple(root.lstrip("/") for root in zfs_roots),
+            # Must be stable across rebuilds: a changed hostid forces
+            # `zpool import -f` (T-096).
+            host_id=(
+                hashlib.sha256(server.encode()).hexdigest()[:8]
+                if zfs_roots
+                else None
+            ),
+            zfs_arc_max_bytes=(
+                zfs_arc_max_by_server[server] * 1024 * 1024
+                if server in zfs_arc_max_by_server
+                else None
+            ),
+        )
+
+    (
+        stacks_by_host,
+        deploy_configs_by_host,
+        data_dirs_by_host,
+        secrets_by_host,
+        insecure_registries_by_host,
+    ) = _stack_delivery(
+        nixos_names,
+        services_model,
+        homepage_model,
+        monitoring_model,
+        secret_ciphertexts,
+    )
+
+    # Shared WireGuard egress gateway (T-066 port). The T-080 seam already
+    # routes the gateway's WireGuard secret here, so staged_secrets need no
+    # special-casing. The dedicated-host contract is ENFORCED here: the kill-switch forward chain (policy drop)
+    # would silently break a co-located stack's forwarded traffic.
+    egress_gateway_by_host: dict[str, NixosEgressGateway] = {}
+    egress = services_model.egress
+    if egress is not None and egress.gateway in nixos_names:
+        if stacks_by_host.get(egress.gateway):
+            stack_names = ", ".join(
+                sorted(stack.name for stack in stacks_by_host[egress.gateway])
+            )
+            raise ValueError(
+                f"host '{egress.gateway}' is the WireGuard egress gateway and "
+                f"must be dedicated: its kill-switch forward chain (policy "
+                f"drop) would break the forwarded traffic of co-located "
+                f"compose stacks ({stack_names}) -- move those stacks to "
+                f"another host"
+            )
+        egress_gateway_by_host[egress.gateway] = NixosEgressGateway(
+            interface=egress.interface
+        )
+
 
     sftp_users_by_host: dict[str, tuple[NativeSftpUser, ...]] = {}
     sftp_shares_by_host: dict[str, tuple[NativeSftpShare, ...]] = {}
@@ -894,6 +949,31 @@ def _with_config_label(stack, service_name: str, label: str):
     return stack.model_copy(update={"compose_file": compose_file})
 
 
+def _reject_darwin_only_nixos_features(
+    darwin_names: set[str],
+    services_model: ServicesModel,
+    delivery: _StackDelivery,
+) -> None:
+    for host_name in sorted(darwin_names):
+        unsupported = []
+        if delivery.data_dirs_by_host.get(host_name):
+            unsupported.append(
+                "data_owner (Colima's shared folders don't keep the ownership)"
+            )
+        if services_model.tunnel_services_by_host.get(host_name):
+            unsupported.append("egress: tunnel (needs the NixOS firewall)")
+        if services_model.egress is not None and (
+            services_model.egress.gateway == host_name
+        ):
+            unsupported.append("the egress gateway role")
+        if delivery.deploy_configs_by_host.get(host_name):
+            unsupported.append("prometheus (its targets ship only to NixOS hosts)")
+        if unsupported:
+            raise ValueError(
+                f"darwin host '{host_name}' cannot run: {'; '.join(unsupported)}"
+            )
+
+
 def _netmask(prefix: int) -> str:
     bits = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
     return ".".join(str((bits >> shift) & 0xFF) for shift in (24, 16, 8, 0))
@@ -904,6 +984,10 @@ def normalize_darwin(
     extra_sources: dict[str, str] | None = None,
     flake_lock: str | None = None,
     native_model: NativeModel | None = None,
+    services_model: ServicesModel | None = None,
+    homepage_model: HomepageModel | None = None,
+    monitoring_model: MonitoringModel | None = None,
+    secret_ciphertexts: dict[str, str] | None = None,
 ) -> DarwinModel:
     """Build the per-host nix-darwin configs ``render_darwin`` formats
     (T-133). Empty when no host sets ``platform: darwin``."""
@@ -915,9 +999,46 @@ def normalize_darwin(
         entry.host: tuple(DarwinApp(**app.model_dump()) for app in entry.apps)
         for entry in native_apps
     }
+    darwin_names = {host.name for host in dns_model.hosts_by_platform("darwin")}
+    delivery = (
+        _stack_delivery(
+            darwin_names,
+            services_model,
+            homepage_model,
+            monitoring_model,
+            secret_ciphertexts,
+        )
+        if services_model is not None
+        else None
+    )
+    if delivery is not None:
+        _reject_darwin_only_nixos_features(darwin_names, services_model, delivery)
     hosts: list[DarwinHost] = []
     for host in dns_model.hosts_by_platform("darwin"):
         assert host.deploy_user is not None
+        stacks: tuple = ()
+        secrets: tuple = _NO_SECRETS
+        colima = None
+        if delivery is not None:
+            stacks = tuple(
+                sorted(
+                    delivery.stacks_by_host.get(host.name, ()),
+                    key=lambda item: item.name,
+                )
+            )
+            secrets = delivery.secrets_by_host.get(host.name, _NO_SECRETS)
+        if stacks or host.darwin_colima is not None:
+            cpus, memory_gib, disk_gib = host.darwin_colima or (4, 6, 100)
+            colima = DarwinColima(
+                cpus=cpus,
+                memory_gib=memory_gib,
+                disk_gib=disk_gib,
+                insecure_registries=(
+                    delivery.insecure_registries_by_host.get(host.name, ())
+                    if delivery is not None
+                    else ()
+                ),
+            )
         network = None
         if host.network is not None:
             if ":" in host.ip:
@@ -949,6 +1070,11 @@ def normalize_darwin(
                 extra_source=extra_sources.get(host.name),
                 casks=casks_by_host.get(host.name, ()),
                 apps=apps_by_host.get(host.name, ()),
+                colima=colima,
+                stacks=stacks,
+                staged_secrets=secrets[0],
+                secret_env_files=secrets[1],
+                secret_files=secrets[2],
             )
         )
     if hosts and flake_lock is not None:
@@ -1545,20 +1671,6 @@ def normalize_services(
             f"services target unmanaged hosts (no platform): {formatted}. "
             f"Set platform on the host record or move the services."
         )
-    darwin_hosts = sorted(
-        {
-            service.host
-            for service in services
-            if platform_by_host[service.host] == "darwin"
-        }
-    )
-    if darwin_hosts:
-        formatted = ", ".join(darwin_hosts)
-        raise ValueError(
-            f"services target darwin hosts: {formatted}. Stack delivery on "
-            f"darwin is not implemented yet (T-133)."
-        )
-
     gpu_by_host ={host.name: host.nixos_gpu for host in dns_model.hosts}
     gpu_less = sorted(
         f"{service.id} (host {service.host})"

@@ -1,5 +1,12 @@
 from pydantic import BaseModel, ConfigDict
 
+from medusa.model.nixos import (
+    NixosSecretEnvFile,
+    NixosSecretFile,
+    NixosStack,
+    NixosStagedSecret,
+)
+
 
 class DarwinNetwork(BaseModel):
     """Static address pinned on the network service bound to ``interface``
@@ -22,6 +29,15 @@ class DarwinApp(BaseModel):
     sha256: str
 
 
+class DarwinColima(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    cpus: int
+    memory_gib: int
+    disk_gib: int
+    insecure_registries: tuple[str, ...] = ()
+
+
 class DarwinHost(BaseModel):
     """One nix-darwin host, fully derived for ``render_darwin`` (T-133)."""
 
@@ -40,6 +56,17 @@ class DarwinHost(BaseModel):
     extra_source: str | None = None
     casks: tuple[str, ...] = ()
     apps: tuple[DarwinApp, ...] = ()
+    # Stacks run in Colima as the deploy user, synced under its home, which
+    # Colima mounts into the VM at the same path.
+    colima: DarwinColima | None = None
+    stacks: tuple[NixosStack, ...] = ()
+    staged_secrets: tuple[NixosStagedSecret, ...] = ()
+    secret_env_files: tuple[NixosSecretEnvFile, ...] = ()
+    secret_files: tuple[NixosSecretFile, ...] = ()
+
+    @property
+    def home(self) -> str:
+        return f"/Users/{self.deploy_user}"
 
 
 class DarwinModel(BaseModel):
