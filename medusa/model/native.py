@@ -47,6 +47,15 @@ class NativeSftpService(BaseModel):
     shares: tuple[NativeSftpShare, ...] = ()
 
 
+class NativeCasks(BaseModel):
+    """Homebrew casks installed on one darwin host (T-133)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    host: str
+    casks: tuple[str, ...]
+
+
 class NativeModel(BaseModel):
     """Host-native daemons with users (T-076). Empty when no native service is
     declared. A native service on an unmanaged host is rejected in
@@ -55,3 +64,4 @@ class NativeModel(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     sftp: tuple[NativeSftpService, ...]
+    casks: tuple[NativeCasks, ...] = ()

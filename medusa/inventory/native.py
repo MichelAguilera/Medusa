@@ -5,7 +5,8 @@ storage bind). A dedicated file rather than `services.yaml`: native daemons do
 not fit the compose-shaped `services` record. Type-specific, not free-form
 passthrough."""
 
-from typing import Literal, Self
+import re
+from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -164,19 +165,69 @@ class SftpServiceInventory(BaseModel):
         return self
 
 
+_CASK_TOKEN = re.compile(r"[a-z0-9][a-z0-9@._+-]*")
+
+
+class CasksServiceInventory(BaseModel):
+    """Homebrew casks on a darwin host: apps that aren't in nixpkgs (T-133)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["casks"]
+    host: str
+    casks: list[str]
+
+    @field_validator("host")
+    @classmethod
+    def _normalize_host(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("native service host cannot be empty")
+        return normalized
+
+    @field_validator("casks")
+    @classmethod
+    def _validate_casks(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("casks service must list at least one cask")
+        for cask in value:
+            if not _CASK_TOKEN.fullmatch(cask):
+                raise ValueError(f"'{cask}' is not a Homebrew cask token")
+        if len(set(value)) != len(value):
+            raise ValueError("casks cannot contain duplicates")
+        return value
+
+
+NativeServiceInventory = Annotated[
+    SftpServiceInventory | CasksServiceInventory, Field(discriminator="type")
+]
+
+
 class NativeServicesInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    native_services: list[SftpServiceInventory] = Field(default_factory=list)
+    native_services: list[NativeServiceInventory] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_one_per_host(self) -> Self:
         # A host's sftp config is a single openssh daemon; two sftp services on
         # one host would render conflicting Match blocks.
-        hosts = [service.host for service in self.native_services]
-        if len(hosts) != len(set(hosts)):
-            raise ValueError("a host may declare at most one sftp native service")
+        keys = [(service.type, service.host) for service in self.native_services]
+        for service_type, host in keys:
+            if keys.count((service_type, host)) > 1:
+                raise ValueError(
+                    f"a host may declare at most one {service_type} native "
+                    f"service ({host})"
+                )
         return self
+
+    @property
+    def sftp_services(self) -> list[SftpServiceInventory]:
+        return [s for s in self.native_services if isinstance(s, SftpServiceInventory)]
+
+    @property
+    def casks_services(self) -> list[CasksServiceInventory]:
+        return [s for s in self.native_services if isinstance(s, CasksServiceInventory)]
 
 
 def parse_native_inventory(data: dict | None) -> NativeServicesInventory:

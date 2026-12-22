@@ -40,6 +40,7 @@ from medusa.model.monitoring import (
     MonitoringTarget,
 )
 from medusa.model.native import (
+    NativeCasks,
     NativeModel,
     NativeSftpService,
     NativeSftpShare,
@@ -398,6 +399,7 @@ NIXPKGS_REF = "github:NixOS/nixpkgs/nixos-26.05"
 DEFAULT_NIXOS_STATE_VERSION = "25.05"
 DARWIN_NIXPKGS_REF = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin"
 NIX_DARWIN_REF = "github:nix-darwin/nix-darwin/nix-darwin-26.05"
+NIX_HOMEBREW_REF = "github:zhaofengli/nix-homebrew"
 DEFAULT_DARWIN_STATE_VERSION = 7
 SFTP_CHROOT_ROOT = "/srv/sftp"
 # Subdir inside each member's chroot where shared spaces mount (T-084):
@@ -671,7 +673,24 @@ def normalize_nixos(
                         ),
                     ]
                 )
+    prometheus_label = None
+    if monitoring_model is not None:
+        jobs = json.dumps(
+            [job.model_dump(mode="json") for job in monitoring_model.jobs],
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(jobs.encode()).hexdigest()[:16]
+        prometheus_label = f"medusa.config-hash={digest}"
     for (host_name, stack_name), configs in stack_configs.items():
+        if prometheus_label is not None and any(
+            config.dest == "prometheus/prometheus-targets.yaml" for config in configs
+        ):
+            stacks_by_host[host_name] = [
+                _with_config_label(stack, "prometheus", prometheus_label)
+                if stack.name == stack_name
+                else stack
+                for stack in stacks_by_host[host_name]
+            ]
         stacks_by_host[host_name] = [
             (
                 stack.model_copy(
@@ -847,10 +866,9 @@ def _validate_flake_lock(
             lock = json.loads(flake_lock)
             node = lock["nodes"][lock["nodes"][lock["root"]]["inputs"][input_name]]
             original = node["original"]
-            locked_ref = (
-                f"{original['type']}:{original['owner']}/{original['repo']}"
-                f"/{original['ref']}"
-            )
+            locked_ref = f"{original['type']}:{original['owner']}/{original['repo']}"
+            if "ref" in original:
+                locked_ref += f"/{original['ref']}"
         except (ValueError, KeyError, TypeError) as error:
             raise ValueError(
                 f"{path} is not a usable flake lock -- {hint}"
@@ -862,6 +880,18 @@ def _validate_flake_lock(
             )
 
 
+def _with_config_label(stack, service_name: str, label: str):
+    """Prometheus reads its targets only at start: the label recreates it."""
+    services = tuple(
+        service.model_copy(update={"config_label": label})
+        if service.name == service_name
+        else service
+        for service in stack.compose_file.services
+    )
+    compose_file = stack.compose_file.model_copy(update={"services": services})
+    return stack.model_copy(update={"compose_file": compose_file})
+
+
 def _netmask(prefix: int) -> str:
     bits = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
     return ".".join(str((bits >> shift) & 0xFF) for shift in (24, 16, 8, 0))
@@ -871,10 +901,13 @@ def normalize_darwin(
     dns_model: DnsModel,
     extra_sources: dict[str, str] | None = None,
     flake_lock: str | None = None,
+    native_model: NativeModel | None = None,
 ) -> DarwinModel:
     """Build the per-host nix-darwin configs ``render_darwin`` formats
     (T-133). Empty when no host sets ``platform: darwin``."""
     extra_sources = extra_sources or {}
+    native_casks = native_model.casks if native_model else ()
+    casks_by_host = {entry.host: entry.casks for entry in native_casks}
     hosts: list[DarwinHost] = []
     for host in dns_model.hosts_by_platform("darwin"):
         assert host.deploy_user is not None
@@ -907,17 +940,23 @@ def normalize_darwin(
                 network=network,
                 node_exporter_port=NODE_EXPORTER_PORT,
                 extra_source=extra_sources.get(host.name),
+                casks=casks_by_host.get(host.name, ()),
             )
         )
     if hosts and flake_lock is not None:
         _validate_flake_lock(
             flake_lock,
-            {"nixpkgs": DARWIN_NIXPKGS_REF, "nix-darwin": NIX_DARWIN_REF},
+            {
+                "nixpkgs": DARWIN_NIXPKGS_REF,
+                "nix-darwin": NIX_DARWIN_REF,
+                "nix-homebrew": NIX_HOMEBREW_REF,
+            },
             "inventory/darwin/flake.lock",
         )
     return DarwinModel(
         nixpkgs_ref=DARWIN_NIXPKGS_REF,
         nix_darwin_ref=NIX_DARWIN_REF,
+        nix_homebrew_ref=NIX_HOMEBREW_REF,
         hosts=tuple(hosts),
         flake_lock=flake_lock if hosts else None,
     )
@@ -938,8 +977,24 @@ def normalize_native(
     mounts_by_host = dict(storage_model.mounts_by_host)
     exports_by_id = {export.id: export for export in storage_model.exports}
 
+    casks: list[NativeCasks] = []
+    for casks_service in inventory.casks_services:
+        host = hosts_by_name.get(casks_service.host)
+        if host is None:
+            raise ValueError(
+                f"native service references unknown host: {casks_service.host}"
+            )
+        if not host.is_darwin:
+            raise ValueError(
+                f"native service 'casks' on host '{casks_service.host}' "
+                f"requires platform: darwin"
+            )
+        casks.append(
+            NativeCasks(host=casks_service.host, casks=tuple(casks_service.casks))
+        )
+
     services: list[NativeSftpService] = []
-    for service in inventory.native_services:
+    for service in inventory.sftp_services:
         host = hosts_by_name.get(service.host)
         if host is None:
             raise ValueError(
@@ -1058,7 +1113,7 @@ def normalize_native(
                 host=service.host, users=tuple(users), shares=tuple(shares)
             )
         )
-    return NativeModel(sftp=tuple(services))
+    return NativeModel(sftp=tuple(services), casks=tuple(casks))
 
 
 def _nixos_deploy_target(host: HostRecord) -> str | None:

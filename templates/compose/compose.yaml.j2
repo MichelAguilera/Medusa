@@ -107,13 +107,16 @@ services:
       - {{ secret | tojson }}
 {% endfor %}
 {% endif %}
-{% if service.labels or service.files_label %}
+{% if service.labels or service.files_label or service.config_label %}
     labels:
 {% for label in service.labels %}
       - {{ label | tojson }}
 {% endfor %}
 {% if service.files_label %}
       - {{ service.files_label | tojson }}
+{% endif %}
+{% if service.config_label %}
+      - {{ service.config_label | tojson }}
 {% endif %}
 {% endif %}
 {% endfor %}

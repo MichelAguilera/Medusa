@@ -233,6 +233,7 @@ def _load_all(
         dns_model,
         _load_darwin_extra_sources(dns_model, paths),
         flake_lock=_load_darwin_flake_lock(paths) if use_flake_lock else None,
+        native_model=native_model,
     )
     if use_flake_lock:
         on_diagnostics(flake_lock_diagnostics(nixos_model))

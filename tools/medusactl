@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.54.0"
+VERSION="0.55.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -75,7 +75,9 @@ Usage:
     medusactl repin-target <name> [--ip <addr>]
     medusactl list-targets [--managed-only]
     medusactl build-installer
-    medusactl lock-update   (re-pin the NixOS and darwin flake inputs into inventory)
+    medusactl lock-update [nixos|darwin] [--new-inputs]
+                            (re-pin flake inputs into inventory; --new-inputs keeps
+                             existing pins and locks only inputs not yet pinned)
 
   Seat (controller):
     medusactl controller-status
@@ -770,23 +772,35 @@ cmd_lock_update() {
     load_config
     require_local_inventory_dir
     require_jq
-    local target remote lock dest platform verb wrote=0 rc
-    local -a ssh_opts
+    local target remote lock dest platform verb wrote=0 rc new_inputs=0 seed
+    local -a ssh_opts platforms=(nixos darwin)
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            nixos|darwin) platforms=("$1") ;;
+            --new-inputs) new_inputs=1 ;;
+            *) fail "lock-update: usage: medusactl lock-update [nixos|darwin] [--new-inputs]" ;;
+        esac
+        shift
+    done
     target=$(ssh_target)
     mapfile -t ssh_opts < <(ssh_base_opts)
     [[ -t 0 ]] || ssh_opts+=(-o BatchMode=yes)
     printf "%s==>%s lock-update\n" "$color_blue" "$color_reset"
     printf "remote:  %s:%s\n" "$target" "$MEDUSA_CONTROLLER_PORT"
-    for platform in nixos darwin; do
+    for platform in "${platforms[@]}"; do
         verb="${platform}-flake"
         dest="$MEDUSACTL_INVENTORY_DIR/inventory/$platform/flake.lock"
+        seed=""
+        if [[ "$new_inputs" -eq 1 && -s "$dest" ]]; then
+            seed=$(<"$dest")
+        fi
         # Locking needs only the inputs, so the flake is locked alone in a
         # scratch dir, taken from <platform>-flake so a lock for an older ref
         # cannot block it. Exit 71: no hosts on the platform, or a seat whose
         # medusa predates the verb.
-        remote=$(remote_command 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; uv run --quiet medusa '"$verb"' > "$d/flake.nix" 2>"$d/err" || { grep -q "No such command" "$d/err" && exit 71; cat "$d/err" >&2; exit 1; }; [ -s "$d/flake.nix" ] || exit 71; (cd "$d" && nix --extra-experimental-features "nix-command flakes" flake update >&2); cat "$d/flake.lock"')
+        remote=$(remote_command 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; uv run --quiet medusa '"$verb"' > "$d/flake.nix" 2>"$d/err" || { grep -q "No such command" "$d/err" && exit 71; cat "$d/err" >&2; exit 1; }; [ -s "$d/flake.nix" ] || exit 71; cat > "$d/seed"; if grep -q nodes "$d/seed"; then mv "$d/seed" "$d/flake.lock"; op=lock; else op=update; fi; (cd "$d" && nix --extra-experimental-features "nix-command flakes" flake "$op" >&2); cat "$d/flake.lock"')
         rc=0
-        lock=$(ssh "${ssh_opts[@]}" "$target" "$remote") || rc=$?
+        lock=$(ssh "${ssh_opts[@]}" "$target" "$remote" <<< "$seed") || rc=$?
         if [[ "$rc" -eq 71 ]]; then
             info "$platform: no hosts on this platform; nothing to lock"
             continue
@@ -799,7 +813,7 @@ cmd_lock_update() {
         printf "%s✓%s lock-update: wrote %s\n" "$color_green" "$color_reset" "$dest"
         jq -r '.nodes | to_entries[] | select(.value.locked.rev != null) | "  \(.key): \(.value.locked.rev[0:12]) (\(.value.locked.lastModified | strftime("%Y-%m-%d")))"' <<< "$lock"
     done
-    [[ "$wrote" -eq 1 ]] || fail "lock-update: the fleet has no NixOS or darwin hosts; nothing to lock"
+    [[ "$wrote" -eq 1 ]] || fail "lock-update: no hosts on ${platforms[*]}; nothing to lock"
     info "review with 'medusactl diff', then 'medusactl publish \"...\"' and deploy"
 }
 

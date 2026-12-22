@@ -30,6 +30,7 @@ class DarwinHost(BaseModel):
     network: DarwinNetwork | None = None
     node_exporter_port: int
     extra_source: str | None = None
+    casks: tuple[str, ...] = ()
 
 
 class DarwinModel(BaseModel):
@@ -41,5 +42,6 @@ class DarwinModel(BaseModel):
 
     nixpkgs_ref: str
     nix_darwin_ref: str
+    nix_homebrew_ref: str
     hosts: tuple[DarwinHost, ...]
     flake_lock: str | None = None

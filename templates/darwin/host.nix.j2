@@ -47,6 +47,29 @@
     port = {{ host.node_exporter_port }};
   };
 
+{% if host.casks %}
+  nix-homebrew = {
+    enable = true;
+    user = "{{ host.deploy_user }}";
+    autoMigrate = true;
+  };
+
+  homebrew = {
+    enable = true;
+    global.autoUpdate = false;
+    onActivation = {
+      autoUpdate = false;
+      upgrade = false;
+      cleanup = "uninstall";
+    };
+    casks = [
+{% for cask in host.casks %}
+      "{{ cask }}"
+{% endfor %}
+    ];
+  };
+
+{% endif %}
   system.activationScripts.postActivation.text = ''
     pmset -a disablesleep 1 standby 0 powernap 0
     wifi=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2 }')

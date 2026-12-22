@@ -7,14 +7,15 @@
     nixpkgs.url = "{{ darwin.nixpkgs_ref }}";
     nix-darwin.url = "{{ darwin.nix_darwin_ref }}";
     nix-darwin.inputs.nixpkgs.follows = "nixpkgs";
+    nix-homebrew.url = "{{ darwin.nix_homebrew_ref }}";
   };
 
-  outputs = { self, nixpkgs, nix-darwin, ... }:
+  outputs = { self, nixpkgs, nix-darwin, nix-homebrew, ... }:
     {
       darwinConfigurations = {
 {% for host in darwin.hosts %}
         {{ host.name }} = nix-darwin.lib.darwinSystem {
-          modules = [ ./hosts/{{ host.name }}.nix{% if host.extra_source is not none %} ./extra/{{ host.name }}.nix{% endif %} ];
+          modules = [ {% if host.casks %}nix-homebrew.darwinModules.nix-homebrew {% endif %}./hosts/{{ host.name }}.nix{% if host.extra_source is not none %} ./extra/{{ host.name }}.nix{% endif %} ];
         };
 {% endfor %}
       };

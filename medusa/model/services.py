@@ -87,6 +87,7 @@ class ComposeService(BaseModel):
     # Changes whenever a file's content does, so compose recreates the
     # container: a bind-mounted file is otherwise read once at start.
     files_label: str | None = None
+    config_label: str | None = None
     # Container DNS servers. Empty for direct services. Tunneled services point
     # at the egress gateway's split resolver so external lookups exit via the
     # tunnel while `.lan` stays local. See T-066.
