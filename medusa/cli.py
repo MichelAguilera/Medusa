@@ -38,7 +38,7 @@ from medusa.inventory.dns_edit import (
 )
 from medusa.inventory.homepage import parse_homepage_inventory
 from medusa.inventory.loader import load_optional_yaml, load_yaml
-from medusa.inventory.native import parse_native_inventory
+from medusa.inventory.native import MODEL_FILE_TYPES, parse_native_inventory
 from medusa.inventory.secrets import parse_secrets_inventory
 from medusa.inventory.services import ServicesInventory, parse_services_inventory
 from medusa.inventory.services_edit import (
@@ -244,6 +244,7 @@ def _load_all(
             placeholder_missing=not require_secret_sources,
         ),
         model_requirements=_load_darwin_model_requirements(paths),
+        model_files=_load_darwin_model_files(paths),
     )
     if use_flake_lock:
         on_diagnostics(flake_lock_diagnostics(nixos_model))
@@ -295,6 +296,17 @@ def _load_darwin_model_requirements(paths: ProjectPaths) -> dict[str, str]:
     return {
         path.name: path.read_text(encoding="utf-8")
         for path in sorted(directory.glob("*.txt"))
+    }
+
+
+def _load_darwin_model_files(paths: ProjectPaths) -> dict[str, bytes]:
+    directory = paths.inventory_dir / "darwin" / "models"
+    if not directory.is_dir():
+        return {}
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file() and path.suffix in MODEL_FILE_TYPES
     }
 
 

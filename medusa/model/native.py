@@ -89,6 +89,8 @@ class NativeModelServer(BaseModel):
     command: tuple[str, ...]
     upstream_model: str | None
     params: tuple[tuple[str, str | int | float | bool], ...]
+    param_files: tuple[tuple[str, str], ...] = ()
+    strip_params: tuple[str, ...] = ()
     check_endpoint: str
     ttl: int
     yield_colima: bool

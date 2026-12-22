@@ -297,6 +297,9 @@ class ModelEnvironmentInventory(BaseModel):
         return value
 
 
+MODEL_FILE_TYPES = {".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg"}
+
+
 class ModelInventory(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -307,6 +310,8 @@ class ModelInventory(BaseModel):
     command: list[str]
     upstream_model: str | None = None
     params: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    param_files: dict[str, str] = Field(default_factory=dict)
+    strip_params: list[str] = Field(default_factory=list)
     check_endpoint: str = "/health"
     ttl: int = Field(default=300, ge=0)
     yield_colima: bool = Field(default=False, alias="yield")
@@ -315,6 +320,38 @@ class ModelInventory(BaseModel):
     @classmethod
     def _name(cls, value: str) -> str:
         return _check_name(value, "model")
+
+    @field_validator("strip_params")
+    @classmethod
+    def _strip_params(cls, value: list[str]) -> list[str]:
+        for key in value:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key == "model":
+                raise ValueError(f"cannot strip '{key}'")
+        return value
+
+    @field_validator("param_files")
+    @classmethod
+    def _param_files(cls, value: dict[str, str]) -> dict[str, str]:
+        for name in value.values():
+            parts = name.split("/")
+            if name.startswith("/") or ".." in parts or not name.endswith(
+                tuple(MODEL_FILE_TYPES)
+            ):
+                raise ValueError(
+                    f"param file '{name}' must be a relative path ending in one of "
+                    f"{', '.join(sorted(MODEL_FILE_TYPES))}"
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _params_disjoint(self) -> Self:
+        clash = (set(self.params) | set(self.strip_params)) & set(self.param_files)
+        clash |= set(self.params) & set(self.strip_params)
+        if clash:
+            raise ValueError(
+                f"model '{self.name}': {', '.join(sorted(clash))} set more than once"
+            )
+        return self
 
     @field_validator("command")
     @classmethod

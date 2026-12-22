@@ -55,6 +55,7 @@ class DarwinModelServer(BaseModel):
     cmd: str
     upstream_model: str | None = None
     params: tuple[tuple[str, str | int | float | bool], ...] = ()
+    strip_params: tuple[str, ...] = ()
     check_endpoint: str
     ttl: int
     yield_colima: bool = False

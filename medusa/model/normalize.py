@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import json
+import pathlib
 import re
 import shlex
 from typing import Literal, NamedTuple
@@ -13,7 +15,7 @@ from medusa.inventory.dns import (
     resolve_host_network,
 )
 from medusa.inventory.homepage import HomepageInventory
-from medusa.inventory.native import NativeServicesInventory
+from medusa.inventory.native import MODEL_FILE_TYPES, NativeServicesInventory
 from medusa.inventory.secrets import SecretsInventory
 from medusa.inventory.services import (
     ServiceSettingInventory,
@@ -957,11 +959,23 @@ def _with_config_label(stack, service_name: str, label: str):
     return stack.model_copy(update={"compose_file": compose_file})
 
 
+def _param_file_uri(host_name: str, name: str, files: dict[str, bytes]) -> str:
+    data = files.get(name)
+    if data is None:
+        raise ValueError(
+            f"models on '{host_name}': param file inventory/darwin/models/{name} "
+            f"does not exist"
+        )
+    mime = MODEL_FILE_TYPES[pathlib.PurePosixPath(name).suffix]
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
 def _darwin_models(
     host_name: str,
     home: str,
     native: NativeModels | None,
     requirements: dict[str, str],
+    files: dict[str, bytes],
 ) -> DarwinModels | None:
     if native is None:
         return None
@@ -997,7 +1011,18 @@ def _darwin_models(
                 )
             ),
             upstream_model=server.upstream_model,
-            params=server.params,
+            params=tuple(
+                sorted(
+                    (
+                        *server.params,
+                        *(
+                            (key, _param_file_uri(host_name, name, files))
+                            for key, name in server.param_files
+                        ),
+                    )
+                )
+            ),
+            strip_params=server.strip_params,
             check_endpoint=server.check_endpoint,
             ttl=server.ttl,
             yield_colima=server.yield_colima,
@@ -1053,6 +1078,7 @@ def normalize_darwin(
     monitoring_model: MonitoringModel | None = None,
     secret_ciphertexts: dict[str, str] | None = None,
     model_requirements: dict[str, str] | None = None,
+    model_files: dict[str, bytes] | None = None,
 ) -> DarwinModel:
     """Build the per-host nix-darwin configs ``render_darwin`` formats
     (T-133). Empty when no host sets ``platform: darwin``."""
@@ -1127,6 +1153,7 @@ def normalize_darwin(
             f"/Users/{host.deploy_user}",
             models_by_host.get(host.name),
             model_requirements,
+            model_files or {},
         )
         if models is not None and any(s.yield_colima for s in models.servers):
             if colima is None:
@@ -1271,6 +1298,8 @@ def normalize_native(
                         command=tuple(model.command),
                         upstream_model=model.upstream_model,
                         params=tuple(sorted(model.params.items())),
+                        param_files=tuple(sorted(model.param_files.items())),
+                        strip_params=tuple(model.strip_params),
                         check_endpoint=model.check_endpoint,
                         ttl=model.ttl,
                         yield_colima=model.yield_colima,
