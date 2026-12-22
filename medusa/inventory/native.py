@@ -198,8 +198,73 @@ class CasksServiceInventory(BaseModel):
         return value
 
 
+_APP_BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]*\.app")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class DarwinAppInventory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    app: str
+    url: str
+    sha256: str
+
+    @field_validator("app")
+    @classmethod
+    def _bundle_name(cls, value: str) -> str:
+        if not _APP_BUNDLE.fullmatch(value):
+            raise ValueError(f"'{value}' is not an app bundle name like 'Foo.app'")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _https_dmg(cls, value: str) -> str:
+        if not value.startswith("https://") or not value.endswith(".dmg"):
+            raise ValueError(f"app url must be an https .dmg: {value}")
+        return value
+
+    @field_validator("sha256")
+    @classmethod
+    def _hex_digest(cls, value: str) -> str:
+        if not _SHA256.fullmatch(value):
+            raise ValueError("app sha256 must be 64 lowercase hex characters")
+        return value
+
+
+class AppsServiceInventory(BaseModel):
+    """Signed apps from a pinned .dmg, copied into /Applications on a darwin
+    host (T-133), for apps whose signature can't survive the Nix store."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["apps"]
+    host: str
+    apps: list[DarwinAppInventory]
+
+    @field_validator("host")
+    @classmethod
+    def _normalize_host(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("native service host cannot be empty")
+        return normalized
+
+    @field_validator("apps")
+    @classmethod
+    def _validate_apps(
+        cls, value: list[DarwinAppInventory]
+    ) -> list[DarwinAppInventory]:
+        if not value:
+            raise ValueError("apps service must list at least one app")
+        names = [app.app for app in value]
+        if len(set(names)) != len(names):
+            raise ValueError("apps cannot list the same bundle twice")
+        return value
+
+
 NativeServiceInventory = Annotated[
-    SftpServiceInventory | CasksServiceInventory, Field(discriminator="type")
+    SftpServiceInventory | CasksServiceInventory | AppsServiceInventory,
+    Field(discriminator="type"),
 ]
 
 
@@ -228,6 +293,10 @@ class NativeServicesInventory(BaseModel):
     @property
     def casks_services(self) -> list[CasksServiceInventory]:
         return [s for s in self.native_services if isinstance(s, CasksServiceInventory)]
+
+    @property
+    def apps_services(self) -> list[AppsServiceInventory]:
+        return [s for s in self.native_services if isinstance(s, AppsServiceInventory)]
 
 
 def parse_native_inventory(data: dict | None) -> NativeServicesInventory:

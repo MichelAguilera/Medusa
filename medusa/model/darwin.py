@@ -14,6 +14,14 @@ class DarwinNetwork(BaseModel):
     nameservers: tuple[str, ...]
 
 
+class DarwinApp(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    app: str
+    url: str
+    sha256: str
+
+
 class DarwinHost(BaseModel):
     """One nix-darwin host, fully derived for ``render_darwin`` (T-133)."""
 
@@ -31,6 +39,7 @@ class DarwinHost(BaseModel):
     node_exporter_port: int
     extra_source: str | None = None
     casks: tuple[str, ...] = ()
+    apps: tuple[DarwinApp, ...] = ()
 
 
 class DarwinModel(BaseModel):

@@ -85,5 +85,41 @@
     networksetup -setmanual "$service" {{ host.network.ip }} {{ host.network.netmask }} {{ host.network.gateway }}
     networksetup -setdnsservers "$service" {{ host.network.nameservers | join(" ") }}
 {% endif %}
+
+    apps_state=/var/lib/medusa/apps
+    mkdir -p "$apps_state"
+    install_app() {
+      if [ "$(cat "$apps_state/$1" 2>/dev/null)" = "$2" ] && [ -d "/Applications/$1" ]; then
+        return 0
+      fi
+      echo "medusa: installing $1"
+      mnt=$(mktemp -d)
+      hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$2" >/dev/null
+      if [ -d "$mnt/$1" ]; then
+        rm -rf "/Applications/$1"
+        ditto "$mnt/$1" "/Applications/$1"
+        echo "$2" > "$apps_state/$1"
+      else
+        echo "medusa: $1 is not in $2" >&2
+      fi
+      hdiutil detach "$mnt" >/dev/null
+      rmdir "$mnt"
+    }
+{% for app in host.apps %}
+    install_app {{ app.app | tojson }} ${pkgs.fetchurl { url = {{ app.url | tojson }}; sha256 = "{{ app.sha256 }}"; }}
+{% endfor %}
+    for marker in "$apps_state"/*; do
+      [ -e "$marker" ] || continue
+      case "$(basename "$marker")" in
+{% for app in host.apps %}
+        {{ app.app | tojson }}) ;;
+{% endfor %}
+        *)
+          echo "medusa: removing $(basename "$marker")"
+          rm -rf "/Applications/$(basename "$marker")"
+          rm -f "$marker"
+          ;;
+      esac
+    done
   '';
 }

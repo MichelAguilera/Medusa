@@ -56,6 +56,23 @@ class NativeCasks(BaseModel):
     casks: tuple[str, ...]
 
 
+class NativeApp(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    app: str
+    url: str
+    sha256: str
+
+
+class NativeApps(BaseModel):
+    """Apps copied from pinned .dmg files into /Applications (T-133)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    host: str
+    apps: tuple[NativeApp, ...]
+
+
 class NativeModel(BaseModel):
     """Host-native daemons with users (T-076). Empty when no native service is
     declared. A native service on an unmanaged host is rejected in
@@ -65,3 +82,4 @@ class NativeModel(BaseModel):
 
     sftp: tuple[NativeSftpService, ...]
     casks: tuple[NativeCasks, ...] = ()
+    apps: tuple[NativeApps, ...] = ()

@@ -28,7 +28,7 @@ from medusa.model.compose import (
     validate_service_mount_refs,
 )
 from medusa.model.coredns import CorednsModel
-from medusa.model.darwin import DarwinHost, DarwinModel, DarwinNetwork
+from medusa.model.darwin import DarwinApp, DarwinHost, DarwinModel, DarwinNetwork
 from medusa.model.dns import DnsModel, DnsZone, HostNetwork, HostRecord
 from medusa.model.homepage import HomepageCard, HomepageGroup, HomepageModel
 from medusa.model.libvirt import LibvirtDomain, LibvirtModel, PciDevice
@@ -40,6 +40,8 @@ from medusa.model.monitoring import (
     MonitoringTarget,
 )
 from medusa.model.native import (
+    NativeApp,
+    NativeApps,
     NativeCasks,
     NativeModel,
     NativeSftpService,
@@ -908,6 +910,11 @@ def normalize_darwin(
     extra_sources = extra_sources or {}
     native_casks = native_model.casks if native_model else ()
     casks_by_host = {entry.host: entry.casks for entry in native_casks}
+    native_apps = native_model.apps if native_model else ()
+    apps_by_host = {
+        entry.host: tuple(DarwinApp(**app.model_dump()) for app in entry.apps)
+        for entry in native_apps
+    }
     hosts: list[DarwinHost] = []
     for host in dns_model.hosts_by_platform("darwin"):
         assert host.deploy_user is not None
@@ -941,6 +948,7 @@ def normalize_darwin(
                 node_exporter_port=NODE_EXPORTER_PORT,
                 extra_source=extra_sources.get(host.name),
                 casks=casks_by_host.get(host.name, ()),
+                apps=apps_by_host.get(host.name, ()),
             )
         )
     if hosts and flake_lock is not None:
@@ -991,6 +999,28 @@ def normalize_native(
             )
         casks.append(
             NativeCasks(host=casks_service.host, casks=tuple(casks_service.casks))
+        )
+
+    apps: list[NativeApps] = []
+    for apps_service in inventory.apps_services:
+        host = hosts_by_name.get(apps_service.host)
+        if host is None:
+            raise ValueError(
+                f"native service references unknown host: {apps_service.host}"
+            )
+        if not host.is_darwin:
+            raise ValueError(
+                f"native service 'apps' on host '{apps_service.host}' "
+                f"requires platform: darwin"
+            )
+        apps.append(
+            NativeApps(
+                host=apps_service.host,
+                apps=tuple(
+                    NativeApp(app=app.app, url=app.url, sha256=app.sha256)
+                    for app in apps_service.apps
+                ),
+            )
         )
 
     services: list[NativeSftpService] = []
@@ -1113,7 +1143,7 @@ def normalize_native(
                 host=service.host, users=tuple(users), shares=tuple(shares)
             )
         )
-    return NativeModel(sftp=tuple(services), casks=tuple(casks))
+    return NativeModel(sftp=tuple(services), casks=tuple(casks), apps=tuple(apps))
 
 
 def _nixos_deploy_target(host: HostRecord) -> str | None:
