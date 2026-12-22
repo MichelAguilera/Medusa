@@ -88,10 +88,12 @@ let
     docker=${pkgs.docker-client}/bin/docker
     compose=${pkgs.docker-compose}/bin/docker-compose
     tries=0
-    until as_user $docker info >/dev/null 2>&1; do
+    # docker answers before Colima writes the VM's resolv.conf; pulls fail until then.
+    until as_user $docker info >/dev/null 2>&1 \
+      && as_user ${pkgs.colima}/bin/colima ssh -- grep -q Colima /etc/resolv.conf 2>/dev/null; do
       tries=$((tries + 1))
       if [ "$tries" -ge 900 ]; then
-        echo "medusa: Colima's docker did not come up" >&2
+        echo "medusa: Colima did not come up" >&2
         exit 1
       fi
       sleep 1
