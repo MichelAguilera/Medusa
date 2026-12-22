@@ -199,8 +199,8 @@ in
   };
 
 {% endif %}
+  launchd.daemons.medusa-colima.command = "${colimaStart}";
   launchd.daemons.medusa-colima.serviceConfig = {
-    ProgramArguments = [ "${colimaStart}" ];
     UserName = user;
     RunAtLoad = true;
     KeepAlive = true;
@@ -209,8 +209,8 @@ in
   };
 
   # At boot; each switch runs the same script from postActivation.
+  launchd.daemons.medusa-stacks.command = "${stacksApply}";
   launchd.daemons.medusa-stacks.serviceConfig = {
-    ProgramArguments = [ "${stacksApply}" ];
     RunAtLoad = true;
     StandardOutPath = "/var/log/medusa-stacks.log";
     StandardErrorPath = "/var/log/medusa-stacks.log";
@@ -218,14 +218,9 @@ in
 {% endif %}
 
 {% if host.models %}
+  # `command` (not ProgramArguments) waits for /nix/store: at boot launchd starts jobs before the Nix volume mounts.
+  launchd.daemons.medusa-models.command = "${pkgs.llama-swap}/bin/llama-swap --config ${../models/{{ host.name }}/llama-swap.yaml} --listen :{{ host.models.port }}";
   launchd.daemons.medusa-models.serviceConfig = {
-    ProgramArguments = [
-      "${pkgs.llama-swap}/bin/llama-swap"
-      "--config"
-      "${../models/{{ host.name }}/llama-swap.yaml}"
-      "--listen"
-      ":{{ host.models.port }}"
-    ];
     UserName = "{{ host.deploy_user }}";
     EnvironmentVariables.HOME = "{{ host.home }}";
     # Model servers write relative paths (mlx-audio's logs/); launchd's default cwd is read-only /.
@@ -242,14 +237,12 @@ in
     block drop in quick proto tcp to any port {{ host.models.port }}
   '';
 
-  launchd.daemons.medusa-pf.serviceConfig = {
-    ProgramArguments = [
-      "/bin/sh"
-      "-c"
-      "/sbin/pfctl -q -f /etc/pf.conf && /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models && { /sbin/pfctl -q -e 2>/dev/null || true; }"
-    ];
-    RunAtLoad = true;
-  };
+  launchd.daemons.medusa-pf.command = "${pkgs.writeShellScript "medusa-pf" ''
+    /sbin/pfctl -q -f /etc/pf.conf 2>/dev/null
+    /sbin/pfctl -q -a com.apple/medusa-models -f /etc/pf.anchors/medusa-models 2>/dev/null
+    /sbin/pfctl -q -e 2>/dev/null || true
+  ''}";
+  launchd.daemons.medusa-pf.serviceConfig.RunAtLoad = true;
 {% if host.models.servers | selectattr("yield_colima") | list %}
 
   environment.etc."medusa/colima-yield".source = colimaYield;
