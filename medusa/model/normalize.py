@@ -28,6 +28,7 @@ from medusa.model.compose import (
     validate_service_mount_refs,
 )
 from medusa.model.coredns import CorednsModel
+from medusa.model.darwin import DarwinHost, DarwinModel, DarwinNetwork
 from medusa.model.dns import DnsModel, DnsZone, HostNetwork, HostRecord
 from medusa.model.homepage import HomepageCard, HomepageGroup, HomepageModel
 from medusa.model.libvirt import LibvirtDomain, LibvirtModel, PciDevice
@@ -154,6 +155,8 @@ def normalize_dns(inventory: DnsInventory) -> DnsModel:
             nixos_state_version=host.nixos_state_version,
             age_recipient=host.age_recipient,
             controller=host.controller,
+            darwin_admin_keys=tuple(host.darwin_admin_keys),
+            darwin_state_version=host.darwin_state_version,
         )
         for host in inventory.hosts
     )
@@ -393,6 +396,9 @@ NIXPKGS_REF = "github:NixOS/nixpkgs/nixos-26.05"
 # must NOT move when the nixpkgs pin is bumped (it guards stateful defaults).
 # Per-host override: nixos_state_version (T-078).
 DEFAULT_NIXOS_STATE_VERSION = "25.05"
+DARWIN_NIXPKGS_REF = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin"
+NIX_DARWIN_REF = "github:nix-darwin/nix-darwin/nix-darwin-26.05"
+DEFAULT_DARWIN_STATE_VERSION = 7
 SFTP_CHROOT_ROOT = "/srv/sftp"
 # Subdir inside each member's chroot where shared spaces mount (T-084):
 # /srv/sftp/<member>/shared/<share-name>.
@@ -827,28 +833,94 @@ def normalize_nixos(
     )
 
 
-def _validate_flake_lock(flake_lock: str) -> None:
+def _validate_flake_lock(
+    flake_lock: str,
+    expected: dict[str, str] | None = None,
+    path: str = "inventory/nixos/flake.lock",
+) -> None:
     """Reject a lock that cannot pin the generated flake: unparseable, or
-    locking nixpkgs against a different ref than NIXPKGS_REF (a stale lock
-    would otherwise only fail at deploy time)."""
+    locking an input against a different ref than the flake wants (a stale
+    lock would otherwise only fail at deploy time)."""
     hint = "run 'medusactl lock-update' and commit the result"
-    try:
-        lock = json.loads(flake_lock)
-        node = lock["nodes"][lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]]
-        original = node["original"]
-        locked_ref = (
-            f"{original['type']}:{original['owner']}/{original['repo']}"
-            f"/{original['ref']}"
+    for input_name, wanted in (expected or {"nixpkgs": NIXPKGS_REF}).items():
+        try:
+            lock = json.loads(flake_lock)
+            node = lock["nodes"][lock["nodes"][lock["root"]]["inputs"][input_name]]
+            original = node["original"]
+            locked_ref = (
+                f"{original['type']}:{original['owner']}/{original['repo']}"
+                f"/{original['ref']}"
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"{path} is not a usable flake lock -- {hint}"
+            ) from error
+        if locked_ref != wanted:
+            raise ValueError(
+                f"{path} pins {input_name} to '{locked_ref}' but the generated "
+                f"flake wants '{wanted}' -- {hint}"
+            )
+
+
+def _netmask(prefix: int) -> str:
+    bits = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+    return ".".join(str((bits >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def normalize_darwin(
+    dns_model: DnsModel,
+    extra_sources: dict[str, str] | None = None,
+    flake_lock: str | None = None,
+) -> DarwinModel:
+    """Build the per-host nix-darwin configs ``render_darwin`` formats
+    (T-133). Empty when no host sets ``platform: darwin``."""
+    extra_sources = extra_sources or {}
+    hosts: list[DarwinHost] = []
+    for host in dns_model.hosts_by_platform("darwin"):
+        assert host.deploy_user is not None
+        network = None
+        if host.network is not None:
+            if ":" in host.ip:
+                raise ValueError(
+                    f"host '{host.name}': darwin network pinning supports "
+                    f"IPv4 only"
+                )
+            network = DarwinNetwork(
+                interface=host.network.interface,
+                ip=host.ip,
+                netmask=_netmask(host.network.prefix),
+                gateway=host.network.gateway,
+                nameservers=host.network.nameservers,
+            )
+        hosts.append(
+            DarwinHost(
+                name=host.name,
+                deploy_user=host.deploy_user,
+                deploy_target=_nixos_deploy_target(host),
+                critical=host.critical is True,
+                dormant=host.is_dormant,
+                admin_keys=host.darwin_admin_keys,
+                state_version=(
+                    host.darwin_state_version or DEFAULT_DARWIN_STATE_VERSION
+                ),
+                timezone=host.timezone,
+                network=network,
+                node_exporter_port=NODE_EXPORTER_PORT,
+                extra_source=extra_sources.get(host.name),
+            )
         )
-    except (ValueError, KeyError, TypeError) as error:
-        raise ValueError(
-            f"inventory/nixos/flake.lock is not a usable flake lock -- {hint}"
-        ) from error
-    if locked_ref != NIXPKGS_REF:
-        raise ValueError(
-            f"inventory/nixos/flake.lock pins nixpkgs to '{locked_ref}' but "
-            f"the generated flake wants '{NIXPKGS_REF}' -- {hint}"
+    if hosts and flake_lock is not None:
+        _validate_flake_lock(
+            flake_lock,
+            {"nixpkgs": DARWIN_NIXPKGS_REF, "nix-darwin": NIX_DARWIN_REF},
+            "inventory/darwin/flake.lock",
         )
+    return DarwinModel(
+        nixpkgs_ref=DARWIN_NIXPKGS_REF,
+        nix_darwin_ref=NIX_DARWIN_REF,
+        hosts=tuple(hosts),
+        flake_lock=flake_lock if hosts else None,
+    )
 
 
 def normalize_native(
@@ -1178,6 +1250,21 @@ def normalize_storage(
         formatted = ", ".join(unknown_clients)
         raise ValueError(f"mounts reference unknown hosts: {formatted}")
 
+    storage_hosts = (
+        {export.server for export in inventory.exports}
+        | {host for mount in inventory.mounts for host in mount.host}
+        | {server.name for server in inventory.servers}
+    )
+    darwin_storage = sorted(
+        storage_hosts & {host.name for host in dns_model.hosts if host.is_darwin}
+    )
+    if darwin_storage:
+        formatted = ", ".join(darwin_storage)
+        raise ValueError(
+            f"storage references darwin hosts: {formatted}. Exports and "
+            f"mounts on darwin are not implemented yet (T-133)."
+        )
+
     exports = {
         export.id: NfsExport(
             id=export.id,
@@ -1373,8 +1460,21 @@ def normalize_services(
             f"services target unmanaged hosts (no platform): {formatted}. "
             f"Set platform on the host record or move the services."
         )
+    darwin_hosts = sorted(
+        {
+            service.host
+            for service in services
+            if platform_by_host[service.host] == "darwin"
+        }
+    )
+    if darwin_hosts:
+        formatted = ", ".join(darwin_hosts)
+        raise ValueError(
+            f"services target darwin hosts: {formatted}. Stack delivery on "
+            f"darwin is not implemented yet (T-133)."
+        )
 
-    gpu_by_host = {host.name: host.nixos_gpu for host in dns_model.hosts}
+    gpu_by_host ={host.name: host.nixos_gpu for host in dns_model.hosts}
     gpu_less = sorted(
         f"{service.id} (host {service.host})"
         for service in services
@@ -2259,7 +2359,10 @@ def normalize_monitoring(
 
     # Host metrics scrape by IP so the scrape set survives a DNS outage.
     if dns_model is not None:
-        for host in dns_model.hosts_by_platform("nixos"):
+        for host in (
+            *dns_model.hosts_by_platform("nixos"),
+            *dns_model.hosts_by_platform("darwin"),
+        ):
             if host.is_dormant:
                 continue
             targets.append(

@@ -58,7 +58,7 @@ class HostRecord(BaseModel):
     # Deploy platform; None = unmanaged (no deploy engine, outside every
     # platform partition). Renderers partition on this; they never branch on
     # it themselves (renderer contract). See T-073/T-108.
-    platform: Literal["nixos"] | None = None
+    platform: Literal["nixos", "darwin"] | None = None
     # Lifecycle state (T-091). "dormant" = declared expected downtime: DNS
     # records and artifacts still render, but the host is excluded from every
     # deploy-facing output (ansible inventory/groups, nixos deploy plan,
@@ -95,6 +95,8 @@ class HostRecord(BaseModel):
     # Control-plane seat (T-099). Carried verbatim; normalize_nixos enforces
     # compute-sterility and derives the control-plane module config from it.
     controller: bool = False
+    darwin_admin_keys: tuple[str, ...] = ()
+    darwin_state_version: int | None = None
 
     @property
     def has_deploy_user(self) -> bool:
@@ -103,6 +105,10 @@ class HostRecord(BaseModel):
     @property
     def is_nixos(self) -> bool:
         return self.platform == "nixos"
+
+    @property
+    def is_darwin(self) -> bool:
+        return self.platform == "darwin"
 
     @property
     def is_dormant(self) -> bool:

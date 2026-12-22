@@ -345,7 +345,7 @@ class HostInventory(BaseModel):
     # Deploy platform (T-073). "nixos" renders to a Nix module/flake driven by
     # nixos-rebuild (T-074/T-075). Unset = unmanaged: no deploy engine — a
     # record must claim its platform explicitly to be deployable (T-108).
-    platform: Literal["nixos"] | None = None
+    platform: Literal["nixos", "darwin"] | None = None
     # Host lifecycle state (T-091). "dormant" declares expected downtime: DNS
     # records and artifacts still render, but deploy dispatch skips the host
     # and the deploy stays green. Only meaningful on a deployable host; a
@@ -404,6 +404,8 @@ class HostInventory(BaseModel):
     # module and may not host stacks, routes, exports, native services, the
     # egress gateway, or coredns (enforced in normalize_nixos). nixos-only.
     controller: bool = False
+    darwin_admin_keys: list[str] = Field(default_factory=list)
+    darwin_state_version: int | None = None
 
     @field_validator("name")
     @classmethod
@@ -552,6 +554,38 @@ class HostInventory(BaseModel):
             raise ValueError(
                 f"host {self.name}: nixos_disko cannot apply to an lxc guest -- "
                 f"a container has no block device to partition"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_darwin_options(self) -> Self:
+        if self.platform != "darwin":
+            if self.darwin_admin_keys:
+                raise ValueError(
+                    f"host {self.name}: darwin_admin_keys requires platform: "
+                    f"darwin"
+                )
+            if self.darwin_state_version is not None:
+                raise ValueError(
+                    f"host {self.name}: darwin_state_version requires "
+                    f"platform: darwin"
+                )
+            return self
+        if self.deploy_user is None:
+            raise ValueError(
+                f"host {self.name}: platform darwin requires deploy_user -- "
+                f"the account the controller logs in as"
+            )
+        if self.deploy_user == "root":
+            raise ValueError(
+                f"host {self.name}: a darwin deploy_user cannot be root -- "
+                f"macOS has no root login; use the GUI account with "
+                f"passwordless sudo"
+            )
+        if self.darwin_state_version is not None and self.darwin_state_version < 1:
+            raise ValueError(
+                f"host {self.name}: darwin_state_version must be a positive "
+                f"integer (nix-darwin system.stateVersion)"
             )
         return self
 

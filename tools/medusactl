@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VERSION="0.53.0"
+VERSION="0.54.0"
 MEDUSA_INSTALL_REF="${MEDUSA_INSTALL_REF:-main}"
 MEDUSA_GITHUB_REPO="${MEDUSA_GITHUB_REPO:-MichelAguilera/Medusa}"
 MEDUSA_BOOTSTRAP_URL="${MEDUSA_BOOTSTRAP_URL:-https://raw.githubusercontent.com/MichelAguilera/Medusa/${MEDUSA_INSTALL_REF}/tools/bootstrap-controller.sh}"
@@ -67,6 +67,7 @@ Usage:
                           [--alias <alias> ...] [--no-seed-hosts]
                           [--force] [--dry-run]
     medusactl install-nixos-target <host> --ip <addr> [--force]
+    medusactl install-darwin-target <host> [--force]
     medusactl remove-target <name> [--dry-run]
                             [--remove-mounts] [--remove-exports]
                             [--remove-services] [--cascade]
@@ -74,7 +75,7 @@ Usage:
     medusactl repin-target <name> [--ip <addr>]
     medusactl list-targets [--managed-only]
     medusactl build-installer
-    medusactl lock-update   (re-pin the NixOS flake inputs into inventory)
+    medusactl lock-update   (re-pin the NixOS and darwin flake inputs into inventory)
 
   Seat (controller):
     medusactl controller-status
@@ -764,27 +765,41 @@ cmd_controller_status() {
 }
 
 cmd_lock_update() {
-    # Re-resolve the generated flake's inputs on the seat and write the lock
-    # into the LOCAL inventory checkout; it takes effect once published.
+    # Re-resolve each generated flake's inputs on the seat and write the locks
+    # into the LOCAL inventory checkout; they take effect once published.
     load_config
     require_local_inventory_dir
     require_jq
-    local target remote lock dest="$MEDUSACTL_INVENTORY_DIR/inventory/nixos/flake.lock"
+    local target remote lock dest platform verb wrote=0 rc
     local -a ssh_opts
     target=$(ssh_target)
     mapfile -t ssh_opts < <(ssh_base_opts)
     [[ -t 0 ]] || ssh_opts+=(-o BatchMode=yes)
-    # Locking needs only the inputs, so the flake is locked alone in a scratch
-    # dir, taken from nixos-flake so a lock for an older ref cannot block it.
-    remote=$(remote_command 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; uv run --quiet medusa nixos-flake > "$d/flake.nix"; [ -s "$d/flake.nix" ] || { echo "the fleet has no NixOS hosts; nothing to lock" >&2; exit 70; }; (cd "$d" && nix --extra-experimental-features "nix-command flakes" flake update >&2); cat "$d/flake.lock"')
     printf "%s==>%s lock-update\n" "$color_blue" "$color_reset"
     printf "remote:  %s:%s\n" "$target" "$MEDUSA_CONTROLLER_PORT"
-    lock=$(ssh "${ssh_opts[@]}" "$target" "$remote") || fail "lock-update: could not lock the flake on the controller"
-    jq -e '.nodes.root' <<< "$lock" >/dev/null 2>&1 || fail "lock-update: the controller returned no usable flake lock"
-    mkdir -p "$(dirname "$dest")"
-    printf '%s\n' "$lock" > "$dest"
-    printf "%s✓%s lock-update: wrote %s\n" "$color_green" "$color_reset" "$dest"
-    jq -r '.nodes | to_entries[] | select(.value.locked.rev != null) | "  \(.key): \(.value.locked.rev[0:12]) (\(.value.locked.lastModified | strftime("%Y-%m-%d")))"' <<< "$lock"
+    for platform in nixos darwin; do
+        verb="${platform}-flake"
+        dest="$MEDUSACTL_INVENTORY_DIR/inventory/$platform/flake.lock"
+        # Locking needs only the inputs, so the flake is locked alone in a
+        # scratch dir, taken from <platform>-flake so a lock for an older ref
+        # cannot block it. Exit 71: no hosts on the platform, or a seat whose
+        # medusa predates the verb.
+        remote=$(remote_command 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; uv run --quiet medusa '"$verb"' > "$d/flake.nix" 2>"$d/err" || { grep -q "No such command" "$d/err" && exit 71; cat "$d/err" >&2; exit 1; }; [ -s "$d/flake.nix" ] || exit 71; (cd "$d" && nix --extra-experimental-features "nix-command flakes" flake update >&2); cat "$d/flake.lock"')
+        rc=0
+        lock=$(ssh "${ssh_opts[@]}" "$target" "$remote") || rc=$?
+        if [[ "$rc" -eq 71 ]]; then
+            info "$platform: no hosts on this platform; nothing to lock"
+            continue
+        fi
+        [[ "$rc" -eq 0 ]] || fail "lock-update: could not lock the $platform flake on the controller"
+        jq -e '.nodes.root' <<< "$lock" >/dev/null 2>&1 || fail "lock-update: the controller returned no usable $platform flake lock"
+        mkdir -p "$(dirname "$dest")"
+        printf '%s\n' "$lock" > "$dest"
+        wrote=1
+        printf "%s✓%s lock-update: wrote %s\n" "$color_green" "$color_reset" "$dest"
+        jq -r '.nodes | to_entries[] | select(.value.locked.rev != null) | "  \(.key): \(.value.locked.rev[0:12]) (\(.value.locked.lastModified | strftime("%Y-%m-%d")))"' <<< "$lock"
+    done
+    [[ "$wrote" -eq 1 ]] || fail "lock-update: the fleet has no NixOS or darwin hosts; nothing to lock"
     info "review with 'medusactl diff', then 'medusactl publish \"...\"' and deploy"
 }
 
@@ -1003,11 +1018,11 @@ cmd_deploy() {
         cat <<EOF
 medusactl deploy [--check] [--limit <pattern>] — render and apply the fleet.
 
-Pulls inventory and renders on the seat, then reconciles every host with
-nixos-rebuild. A controller seat leads the plan with its own local switch
-(T-099); the ansible era ended with the controller succession.
+Pulls inventory and renders on the seat, then reconciles every NixOS host with
+nixos-rebuild and every darwin host with darwin-rebuild, run on the Mac
+(T-133). A controller seat leads the plan with its own local switch (T-099).
 
-  --check            Dry run (render + NixOS dry-activate).
+  --check            Dry run (render, NixOS dry-activate, darwin build).
   --limit <pattern>  Reconcile only hosts whose NAME matches <pattern>
                      (host, comma list, or glob). The render always runs
                      unrestricted so a targeted host stays resolvable.
@@ -1047,12 +1062,14 @@ EOF
             || fail "deploy --check failed"
         # T-075: refresh=0 — the render above already refreshed the flake.
         _nixos_apply_run dry-activate 0 "$limit"
+        _darwin_apply_run build "$limit"
     else
         run_logged deploy \
             "$(inventory_pull_cmd)uv run medusa render" \
             || fail "deploy failed"
         # T-075: refresh=0 — the deploy step just rendered.
         _nixos_apply_run switch 0 "$limit"
+        _darwin_apply_run switch "$limit"
     fi
 }
 
@@ -2029,6 +2046,291 @@ REMOTE
     return 1
 }
 
+NIX_INSTALLER_VERSION="2.36.1"
+NIX_INSTALLER_SHA256="70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36"
+
+# Runs on the Mac (bash 3.2): build the staged flake as the deploy user, then
+# switch with darwin-rebuild from the built system, so the first switch needs
+# no darwin-rebuild already installed.
+_darwin_target_script() {
+    cat <<'TARGET'
+set -euo pipefail
+export PATH="/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:$PATH"
+export NIX_CONFIG="experimental-features = nix-command flakes"
+d="$HOME/.local/state/medusa/darwin-flake"
+lock_flags="--no-write-lock-file"
+[ ! -f "$d/flake.lock" ] || lock_flags="--no-update-lock-file"
+out=$(nix build --no-link --print-out-paths $lock_flags "path:$d#darwinConfigurations.$HOST.system")
+if [ "$ACTION" != "switch" ]; then
+    echo "built $out (not activated)"
+    exit 0
+fi
+sudo -n env NIX_CONFIG="$NIX_CONFIG" "$out/sw/bin/darwin-rebuild" switch $lock_flags --flake "path:$d#$HOST"
+TARGET
+}
+
+# Controller-side helpers shared by the darwin apply and the bootstrap.
+_darwin_controller_lib() {
+    cat <<'LIB'
+darwin_stage() {
+    tar -C "$MEDUSA_GENERATED_DIR/darwin" -cf - . \
+        | ssh -o BatchMode=yes "$1" 'd="$HOME/.local/state/medusa/darwin-flake"; rm -rf "$d" && mkdir -p "$d" && tar -xf - -C "$d"'
+}
+darwin_switch() {
+    ssh -o BatchMode=yes "$1" "HOST=$2 ACTION=$3 bash -s" <<< "$DARWIN_TARGET_SCRIPT"
+}
+LIB
+}
+
+_darwin_apply_run() {
+    # $1 = action ("switch" | "build"); $2 = limit pattern (empty = all).
+    local action=$1 limit=${2:-}
+    local remote
+    remote=$(_darwin_controller_lib; cat <<'REMOTE'
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+cd "$MEDUSA_CONTROLLER_PATH"
+errf=$(mktemp)
+trap 'rm -f "$errf"' EXIT
+if ! plan=$(uv run medusa darwin-deploy-plan 2>"$errf"); then
+    if grep -q "No such command" "$errf"; then
+        echo "the controller's medusa predates darwin hosts; darwin $ACTION skipped (run 'medusactl update')"
+        exit 0
+    fi
+    cat "$errf" >&2
+    exit 1
+fi
+if [[ -z "${plan//[[:space:]]/}" ]]; then
+    echo "no darwin hosts in fleet; darwin $ACTION skipped"
+    exit 0
+fi
+if [[ -n "${LIMIT:-}" ]]; then
+    IFS=',:' read -r -a _toks <<< "$LIMIT"
+    filtered=""
+    while IFS=$'\t' read -r host target reach; do
+        [[ -n "$host" ]] || continue
+        for t in "${_toks[@]}"; do
+            [[ -n "$t" && "$t" != '!'* && "$t" != '&'* ]] || continue
+            # shellcheck disable=SC2053  # intentional glob match
+            if [[ "$host" == $t ]]; then
+                filtered+="${host}"$'\t'"${target}"$'\t'"${reach}"$'\n'
+                break
+            fi
+        done
+    done <<< "$plan"
+    plan=$filtered
+    if [[ -z "${plan//[[:space:]]/}" ]]; then
+        echo "no darwin hosts matched --limit '$LIMIT'; darwin $ACTION skipped"
+        exit 0
+    fi
+fi
+probe_host() {
+    local out err ssh_rc=0
+    err=$(mktemp)
+    out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "$1" scutil --get LocalHostName 2>"$err") || ssh_rc=$?
+    actual=$(tr -d '[:space:]' <<< "$out")
+    probe_err=$(head -1 "$err" | tr -d '\r')
+    probe=ok
+    if [[ "$ssh_rc" -ne 0 || -z "$actual" ]]; then
+        probe=error
+        if [[ "$ssh_rc" -eq 255 ]] && grep -qE 'timed out|No route to host|Connection refused|Network is unreachable' "$err"; then
+            probe=unreachable
+        fi
+    fi
+    rm -f "$err"
+}
+critical_down=0
+while IFS=$'\t' read -r host target reach; do
+    [[ -n "$host" && "$reach" == "critical" ]] || continue
+    probe_host "$target"
+    if [[ "$probe" == "unreachable" ]]; then
+        echo "  ✗ $host: critical host unreachable at $target; no darwin host was deployed" >&2
+        echo "RESULT $host failed"
+        critical_down=1
+    fi
+done <<< "$plan"
+[[ "$critical_down" -eq 0 ]] || exit 1
+rc=0
+while IFS=$'\t' read -r host target reach; do
+    [[ -n "$host" ]] || continue
+    echo "==> darwin-rebuild $ACTION: $host ($target)"
+    probe_host "$target"
+    if [[ "$probe" == "unreachable" && "$reach" != "critical" && -z "${LIMIT:-}" ]]; then
+        echo "  - $host: unreachable at $target; skipped (not critical)"
+        echo "RESULT $host skipped"
+        continue
+    fi
+    if [[ "$probe" != "ok" ]]; then
+        echo "  ✗ $host: hostname preflight could not read LocalHostName on $target${probe_err:+ ($probe_err)}" >&2
+        echo "RESULT $host failed"
+        rc=1
+        continue
+    fi
+    if [[ "$actual" != "$host" ]]; then
+        echo "  ✗ $host: refusing $ACTION — $target reports LocalHostName '$actual' but the flake attribute names '$host' (a Mac that was never bootstrapped needs 'medusactl install-darwin-target $host')" >&2
+        echo "RESULT $host failed"
+        rc=1
+        continue
+    fi
+    if darwin_stage "$target" < /dev/null && darwin_switch "$target" "$host" "$ACTION"; then
+        printf '\nRESULT %s ok\n' "$host"
+    else
+        echo "  ✗ $host: darwin-rebuild $ACTION failed" >&2
+        echo "RESULT $host failed"
+        rc=1
+    fi
+done <<< "$plan"
+exit $rc
+REMOTE
+)
+    local target ssh_opts log rc=0
+    target=$(ssh_target)
+    log=$(log_path "darwin-apply")
+    mapfile -t ssh_opts < <(ssh_base_opts)
+
+    printf "%s==>%s darwin-apply (%s)\n" "$color_blue" "$color_reset" "$action"
+    printf "remote:  %s:%s\n" "$target" "$MEDUSA_CONTROLLER_PORT"
+    printf "log:    %s\n" "$log"
+
+    local env_prefix
+    env_prefix=$(printf "MEDUSA_CONTROLLER_PATH=%q MEDUSA_INVENTORY_DIR=%q MEDUSA_SECRETS_DIR=%q MEDUSA_GENERATED_DIR=%q ACTION=%q LIMIT=%q DARWIN_TARGET_SCRIPT=%q" \
+        "$MEDUSA_CONTROLLER_PATH" \
+        "$MEDUSA_CONTROLLER_INVENTORY_PATH/inventory" \
+        "$MEDUSA_CONTROLLER_INVENTORY_PATH/secrets" \
+        "$MEDUSA_CONTROLLER_GENERATED_PATH" \
+        "$action" "$limit" "$(_darwin_target_script)")
+
+    ssh "${ssh_opts[@]}" "$target" "$env_prefix bash -s" <<< "$remote" 2>&1 | tee "$log" \
+        || rc=${PIPESTATUS[0]}
+    sanitize_log "$log"
+    warn_skipped_targets "$log"
+    if [[ "$rc" -eq 0 ]]; then
+        printf "%s✓%s darwin-apply\n" "$color_green" "$color_reset"
+        return 0
+    fi
+    printf "%s✗%s darwin-apply failed (log: %s)\n" "$color_red" "$color_reset" "$log" >&2
+    return 1
+}
+
+cmd_install_darwin_target() {
+    load_config
+    if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || -z "${1:-}" ]]; then
+        cat <<EOF
+medusactl install-darwin-target <host> [--force] — first-time stand-up of a
+                  darwin (nix-darwin) host.
+
+The Mac must be a clean macOS install with the console steps done (see Darwin
+in architecture-decisions.md): FileVault off, auto-login, Remote Login on, the
+controller's key authorized for the deploy user, and passwordless sudo.
+
+From the seat, over SSH as the host's deploy_user, this:
+  1. checks the target is an Apple Silicon Mac with passwordless sudo;
+  2. installs Nix ${NIX_INSTALLER_VERSION} (multi-user) unless present, from the
+     official installer, verified against a pinned SHA-256;
+  3. renames the installer's /etc/nix/nix.conf, /etc/bashrc and /etc/zshrc to
+     *.before-nix-darwin so nix-darwin can own them;
+  4. stages the rendered darwin flake and runs the first darwin-rebuild switch.
+
+The first switch turns off SSH password login; the deploy user's keys from
+inventory (darwin_admin_keys) stay authorized. Ongoing changes use
+'medusactl deploy'.
+
+  <host>   flake attribute (generated/darwin#<host>); must be in inventory as
+           platform: darwin, committed and pushed.
+  --force  skip the confirmation prompt.
+EOF
+        return 0
+    fi
+    local host="" force=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force=1 ;;
+            -*) fail "unknown argument to install-darwin-target: $1" ;;
+            *) [[ -z "$host" ]] || fail "unexpected argument: $1"; host=$1 ;;
+        esac
+        shift
+    done
+    [[ -n "$host" ]] || fail "install-darwin-target: <host> is required"
+    warn "This installs Nix on '$host' and hands its configuration to nix-darwin; SSH password login will be turned off."
+    if [[ "$force" -ne 1 ]]; then
+        confirm "Bootstrap darwin host '$host'?" || fail "aborted"
+    fi
+    require_clean_for_deploy
+
+    local remote
+    remote=$(_darwin_controller_lib; cat <<'REMOTE'
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+git -C "$MEDUSA_INVENTORY_ROOT" pull --ff-only
+cd "$MEDUSA_CONTROLLER_PATH"
+uv run medusa render
+target=$(uv run medusa darwin-deploy-plan | awk -F'\t' -v h="$HOST" '$1 == h { print $2 }')
+[[ -n "$target" ]] || { echo "'$HOST' is not an active platform: darwin host in the rendered inventory" >&2; exit 70; }
+echo "==> preflight: $target"
+ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$target" bash -s <<'PRE'
+set -e
+[ "$(uname -s)" = Darwin ] || { echo "not macOS: $(uname -s)" >&2; exit 1; }
+[ "$(uname -m)" = arm64 ] || { echo "not Apple Silicon: $(uname -m)" >&2; exit 1; }
+sudo -n true || { echo "the deploy user has no passwordless sudo" >&2; exit 1; }
+[ "$(fdesetup isactive 2>/dev/null || true)" != true ] || echo "warning: FileVault is on; the Mac will not come back unattended after a reboot" >&2
+sw_vers -productVersion
+PRE
+echo "==> nix: $target"
+ssh -o BatchMode=yes "$target" "VERSION=$NIX_VERSION SHA=$NIX_SHA bash -s" <<'NIX'
+set -euo pipefail
+if [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+    /nix/var/nix/profiles/default/bin/nix --version
+    exit 0
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -sSfL "https://releases.nixos.org/nix/nix-$VERSION/install" -o "$tmp/install"
+actual=$(shasum -a 256 "$tmp/install" | awk '{ print $1 }')
+[ "$actual" = "$SHA" ] || { echo "nix installer checksum mismatch: $actual" >&2; exit 1; }
+sh "$tmp/install" --daemon --yes
+for f in /etc/nix/nix.conf /etc/bashrc /etc/zshrc; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        sudo -n mv "$f" "$f.before-nix-darwin"
+    fi
+done
+/nix/var/nix/profiles/default/bin/nix --version
+NIX
+echo "==> darwin-rebuild switch: $HOST ($target)"
+darwin_stage "$target"
+darwin_switch "$target" "$HOST" switch
+echo "==> LocalHostName: $(ssh -o BatchMode=yes "$target" scutil --get LocalHostName)"
+REMOTE
+)
+    local target ssh_opts log rc=0
+    target=$(ssh_target)
+    log=$(log_path "install-darwin-$host")
+    mapfile -t ssh_opts < <(ssh_base_opts)
+
+    printf "%s==>%s install-darwin-target %s\n" "$color_blue" "$color_reset" "$host"
+    printf "remote:  %s:%s\n" "$target" "$MEDUSA_CONTROLLER_PORT"
+    printf "log:    %s\n" "$log"
+
+    local env_prefix
+    env_prefix=$(printf "MEDUSA_CONTROLLER_PATH=%q MEDUSA_INVENTORY_ROOT=%q MEDUSA_INVENTORY_DIR=%q MEDUSA_SECRETS_DIR=%q MEDUSA_GENERATED_DIR=%q HOST=%q NIX_VERSION=%q NIX_SHA=%q DARWIN_TARGET_SCRIPT=%q" \
+        "$MEDUSA_CONTROLLER_PATH" \
+        "$MEDUSA_CONTROLLER_INVENTORY_PATH" \
+        "$MEDUSA_CONTROLLER_INVENTORY_PATH/inventory" \
+        "$MEDUSA_CONTROLLER_INVENTORY_PATH/secrets" \
+        "$MEDUSA_CONTROLLER_GENERATED_PATH" \
+        "$host" "$NIX_INSTALLER_VERSION" "$NIX_INSTALLER_SHA256" "$(_darwin_target_script)")
+
+    ssh "${ssh_opts[@]}" "$target" "$env_prefix bash -s" <<< "$remote" 2>&1 | tee "$log" \
+        || rc=${PIPESTATUS[0]}
+    sanitize_log "$log"
+    if [[ "$rc" -eq 0 ]]; then
+        printf "%s✓%s install-darwin-target %s (now reconcile with 'medusactl deploy')\n" \
+            "$color_green" "$color_reset" "$host"
+        return 0
+    fi
+    printf "%s✗%s install-darwin-target %s failed (log: %s)\n" "$color_red" "$color_reset" "$host" "$log" >&2
+    return 1
+}
+
 cmd_build_installer() {
     load_config
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -2619,7 +2921,7 @@ _medusactl_complete() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="status controller-status shell check render deploy compose dcv vm exec add-target install-nixos-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
+    commands="status controller-status shell check render deploy compose dcv vm exec add-target install-nixos-target install-darwin-target build-installer lock-update remove-target promote-target list-targets repin-target update self-update completion ssh-disconnect undo history uninstall config version diff commit push publish discard"
 
     if [[ "$COMP_CWORD" -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -2677,6 +2979,7 @@ _medusactl() {
         'vm:apply, start, stop or inspect VMs hosted on this machine'
         'exec:run a program registered in the inventory inside its container'
         'install-nixos-target:first-time NixOS install via nixos-anywhere'
+        'install-darwin-target:first-time nix-darwin stand-up of a Mac'
         'build-installer:build the installer ISO on the seat'
         'remove-target:strip a host from inventory'
         'promote-target:clear bootstrap_ip so the host drops out of /etc/hosts'
@@ -3173,6 +3476,10 @@ case "${1:-}" in
     install-nixos-target)
         shift
         cmd_install_nixos_target "$@"
+        ;;
+    install-darwin-target)
+        shift
+        cmd_install_darwin_target "$@"
         ;;
     build-installer)
         shift

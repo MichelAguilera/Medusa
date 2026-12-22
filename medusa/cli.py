@@ -14,6 +14,7 @@ from medusa.diagnostics import (
     Severity,
     diagnostic_errors,
     diagnostic_warnings,
+    darwin_flake_lock_diagnostics,
     flake_lock_diagnostics,
     service_diagnostics,
     sops_recipient_diagnostics,
@@ -57,6 +58,7 @@ from medusa.inventory.storage_edit import (
 )
 from medusa.model.coredns import CorednsModel
 from medusa.model.dns import DnsModel
+from medusa.model.darwin import DarwinModel
 from medusa.model.homepage import HomepageModel
 from medusa.model.hosts import ManagedHostsModel
 from medusa.model.monitoring import MonitoringModel
@@ -66,6 +68,7 @@ from medusa.model.nixos import NixosModel
 from medusa.model.normalize import (
     normalize_managed_hosts,
     normalize_coredns,
+    normalize_darwin,
     normalize_dns,
     normalize_homepage,
     resolve_auth_secrets,
@@ -86,6 +89,7 @@ from medusa.render.auth import render_auth
 from medusa.render.caddy import render_caddy
 from medusa.render.egress import render_egress
 from medusa.render.coredns import render_coredns
+from medusa.render.darwin import render_darwin
 from medusa.render.docs import render_docs
 from medusa.render.homepage import render_homepage
 from medusa.render.libvirt import render_libvirt
@@ -140,6 +144,7 @@ class _Inventory:
     managed_hosts_model: ManagedHostsModel
     native_model: NativeModel
     nixos_model: NixosModel
+    darwin_model: DarwinModel
     libvirt_model: LibvirtModel
     sops_model: SopsConfigModel
 
@@ -224,8 +229,14 @@ def _load_all(
         managed_hosts_model=managed_hosts_model,
         flake_lock=_load_flake_lock(paths) if use_flake_lock else None,
     )
+    darwin_model = normalize_darwin(
+        dns_model,
+        _load_darwin_extra_sources(dns_model, paths),
+        flake_lock=_load_darwin_flake_lock(paths) if use_flake_lock else None,
+    )
     if use_flake_lock:
         on_diagnostics(flake_lock_diagnostics(nixos_model))
+        on_diagnostics(darwin_flake_lock_diagnostics(darwin_model))
     sops_model = normalize_sops(
         dns_model,
         services_model,
@@ -248,6 +259,7 @@ def _load_all(
         managed_hosts_model=managed_hosts_model,
         native_model=native_model,
         nixos_model=nixos_model,
+        darwin_model=darwin_model,
         libvirt_model=normalize_libvirt(dns_inventory),
         sops_model=sops_model,
     )
@@ -258,6 +270,24 @@ def _load_flake_lock(paths: ProjectPaths) -> str | None:
     pins the generated flake's inputs; None when the inventory has none."""
     path = paths.inventory_dir / "nixos" / "flake.lock"
     return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def _load_darwin_flake_lock(paths: ProjectPaths) -> str | None:
+    path = paths.inventory_dir / "darwin" / "flake.lock"
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def _load_darwin_extra_sources(
+    dns_model: DnsModel, paths: ProjectPaths
+) -> dict[str, str]:
+    """Each darwin host's optional escape-hatch module,
+    ``inventory/darwin/<host>.nix``, carried verbatim (T-133)."""
+    sources: dict[str, str] = {}
+    for host in dns_model.hosts_by_platform("darwin"):
+        path = paths.inventory_dir / "darwin" / f"{host.name}.nix"
+        if path.is_file():
+            sources[host.name] = path.read_text(encoding="utf-8")
+    return sources
 
 
 def _load_disko_sources(
@@ -362,6 +392,7 @@ def _render(loaded: _Inventory) -> dict[Path, str]:
         **render_sops_config(loaded.sops_model, templates_dir, generated_dir),
         **render_storage_manifest(loaded.storage_model, templates_dir, generated_dir),
         **render_nixos(loaded.nixos_model, templates_dir, generated_dir),
+        **render_darwin(loaded.darwin_model, templates_dir, generated_dir),
         **render_libvirt(loaded.libvirt_model, templates_dir, generated_dir),
         **render_docs(
             loaded.dns_model,
@@ -716,6 +747,58 @@ def nixos_flake(root: Path | None = ROOT_OPTION) -> None:
     flake = files.get(paths.generated_dir / "nixos" / "flake.nix")
     if flake is not None:
         typer.echo(flake, nl=False)
+
+
+@app.command("darwin-flake", rich_help_panel=_PIPELINE_PANEL)
+def darwin_flake(root: Path | None = ROOT_OPTION) -> None:
+    """Print the generated darwin flake.nix, ignoring any committed lock.
+    Consumed by `medusactl lock-update`; prints nothing without darwin hosts
+    (T-133)."""
+    paths = _paths(root)
+    try:
+        loaded = _load_all(
+            paths, on_diagnostics=lambda _: None, use_flake_lock=False
+        )
+    except (ValidationError, ValueError, NotImplementedError) as error:
+        _fail(str(error))
+    files = render_darwin(loaded.darwin_model, paths.templates_dir, paths.generated_dir)
+    flake = files.get(paths.generated_dir / "darwin" / "flake.nix")
+    if flake is not None:
+        typer.echo(flake, nl=False)
+
+
+@app.command("darwin-deploy-plan", rich_help_panel=_PIPELINE_PANEL)
+def darwin_deploy_plan(
+    root: Path | None = ROOT_OPTION,
+    json_output: bool = JSON_OPTION,
+) -> None:
+    """Emit the darwin deploy plan consumed by `medusactl deploy`: one
+    ``<host>\\t<user@endpoint>\\t<critical|optional>`` line per active darwin
+    host. The flake attribute is the host name. Dormant hosts are skipped
+    (T-133)."""
+    paths = _paths(root)
+    try:
+        loaded = _load_all(paths, on_diagnostics=lambda _: None)
+    except (ValidationError, ValueError, NotImplementedError) as error:
+        _fail(str(error))
+    plan = [
+        {"name": host.name, "target": host.deploy_target, "critical": host.critical}
+        for host in loaded.darwin_model.hosts
+        if not host.dormant
+    ]
+    skipped = [
+        {"name": host.name, "reason": "dormant"}
+        for host in loaded.darwin_model.hosts
+        if host.dormant
+    ]
+    if json_output:
+        _emit_json({"hosts": plan, "skipped": skipped})
+        return
+    for entry in skipped:
+        typer.echo(f"darwin host '{entry['name']}' skipped (dormant)", err=True)
+    for entry in plan:
+        reachability = "critical" if entry["critical"] else "optional"
+        typer.echo(f"{entry['name']}\t{entry['target']}\t{reachability}")
 
 
 @app.command("list-stacks", rich_help_panel=_PIPELINE_PANEL)

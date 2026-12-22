@@ -3,6 +3,7 @@ from enum import StrEnum
 
 from medusa.inventory.services import ServicesInventory
 from medusa.inventory.storage import StorageInventory
+from medusa.model.darwin import DarwinModel
 from medusa.model.dns import DnsModel
 from medusa.model.nixos import NixosModel
 from medusa.model.services import ServicesModel
@@ -91,6 +92,21 @@ def flake_lock_diagnostics(nixos_model: NixosModel) -> tuple[Diagnostic, ...]:
             "no inventory/nixos/flake.lock; the flake inputs (nixpkgs, disko) "
             "are unpinned and re-resolve on every deploy. Run 'medusactl "
             "lock-update' and commit the result.",
+        ),
+    )
+
+
+def darwin_flake_lock_diagnostics(
+    darwin_model: DarwinModel,
+) -> tuple[Diagnostic, ...]:
+    if not darwin_model.hosts or darwin_model.flake_lock is not None:
+        return ()
+    return (
+        Diagnostic(
+            Severity.WARNING,
+            "no inventory/darwin/flake.lock; the darwin flake inputs "
+            "(nixpkgs, nix-darwin) are unpinned and re-resolve on every "
+            "deploy. Run 'medusactl lock-update' and commit the result.",
         ),
     )
 
