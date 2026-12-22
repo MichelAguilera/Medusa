@@ -1007,6 +1007,7 @@ def _darwin_models(
     return DarwinModels(
         port=native.port,
         allow_ips=native.allow_ips,
+        packages=native.packages,
         environments=tuple(envs.values()),
         servers=servers,
     )
@@ -1256,6 +1257,7 @@ def normalize_native(
                 host=models_service.host,
                 port=models_service.port,
                 allow_ips=tuple(allow_ips),
+                packages=tuple(models_service.packages),
                 environments=tuple(
                     NativeModelEnvironment(
                         name=env.name, python=env.python, requirements=env.requirements

@@ -223,6 +223,7 @@ in
   launchd.daemons.medusa-models.serviceConfig = {
     UserName = "{{ host.deploy_user }}";
     EnvironmentVariables.HOME = "{{ host.home }}";
+    EnvironmentVariables.PATH = "{% for package in host.models.packages %}${pkgs.{{ package }}}/bin:{% endfor %}/usr/bin:/bin:/usr/sbin:/sbin";
     # Model servers write relative paths (mlx-audio's logs/); launchd's default cwd is read-only /.
     WorkingDirectory = "{{ host.home }}/.local/share/medusa-models";
     RunAtLoad = true;

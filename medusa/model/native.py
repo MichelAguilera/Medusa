@@ -102,6 +102,7 @@ class NativeModels(BaseModel):
     host: str
     port: int
     allow_ips: tuple[str, ...]
+    packages: tuple[str, ...] = ()
     environments: tuple[NativeModelEnvironment, ...]
     servers: tuple[NativeModelServer, ...]
 

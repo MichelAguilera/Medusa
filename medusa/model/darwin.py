@@ -65,6 +65,7 @@ class DarwinModels(BaseModel):
 
     port: int
     allow_ips: tuple[str, ...]
+    packages: tuple[str, ...] = ()
     environments: tuple[DarwinModelEnvironment, ...]
     servers: tuple[DarwinModelServer, ...]
 

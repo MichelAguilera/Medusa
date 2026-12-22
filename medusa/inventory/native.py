@@ -337,8 +337,18 @@ class ModelsServiceInventory(BaseModel):
     host: str
     port: int = Field(ge=1024, le=65535)
     allow: list[str]
+    # nixpkgs attributes on the model servers' PATH (e.g. ffmpeg for mp3).
+    packages: list[str] = Field(default_factory=list)
     environments: list[ModelEnvironmentInventory]
     models: list[ModelInventory]
+
+    @field_validator("packages")
+    @classmethod
+    def _packages(cls, value: list[str]) -> list[str]:
+        for package in value:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", package):
+                raise ValueError(f"'{package}' is not a nixpkgs attribute name")
+        return value
 
     @field_validator("host")
     @classmethod
